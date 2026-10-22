@@ -10,8 +10,10 @@ mod common;
 use common::mock_wallet::MockWallet;
 use common::test_server::create_test_server;
 
-use bsv::auth::clients::AuthFetch;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use bsv::auth::{clients::AuthFetch, peer::Peer, transports::http::SimplifiedHTTPTransport};
 use bsv::primitives::private_key::PrivateKey;
+use futures_util::StreamExt;
 
 use std::collections::HashMap;
 use std::sync::Once;
@@ -941,4 +943,63 @@ async fn test_unauthenticated_request_returns_ts_parity_401() {
         body.get("description").is_none(),
         "401 body must not carry `description` (TS spec uses `message`)"
     );
+}
+
+/// An explicitly opted-in application-managed response must reach the client
+/// before its body completes. The handler's body never terminates, so this
+/// test would time out if the middleware attempted ordinary response signing.
+#[tokio::test]
+async fn test_application_managed_response_streams_after_full_request_authentication() {
+    let base_url = get_server_url().await;
+    let client_wallet = MockWallet::new(PrivateKey::from_random().expect("generate client key"));
+    let transport = std::sync::Arc::new(SimplifiedHTTPTransport::new(base_url));
+    let peer = Peer::new(client_wallet, transport);
+    let session = peer
+        .get_authenticated_session("")
+        .await
+        .expect("BRC-103 handshake must succeed");
+    let request_id = [91_u8; 32];
+    let payload = bsv_auth_axum_middleware::payload::serialize_request_payload(
+        &request_id,
+        "GET",
+        "/application-managed-stream",
+        "",
+        &[],
+        None,
+    );
+    let message = peer
+        .create_general_message(&session.peer_identity_key, payload)
+        .await
+        .expect("request signing must succeed");
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        reqwest::Client::new()
+            .get(format!("{base_url}/application-managed-stream"))
+            .header("x-bsv-auth-version", &message.version)
+            .header("x-bsv-auth-identity-key", &message.identity_key)
+            .header("x-bsv-auth-nonce", message.nonce.as_deref().unwrap())
+            .header(
+                "x-bsv-auth-your-nonce",
+                message.your_nonce.as_deref().unwrap(),
+            )
+            .header(
+                "x-bsv-auth-signature",
+                hex::encode(message.signature.as_deref().unwrap()),
+            )
+            .header("x-bsv-auth-request-id", BASE64.encode(request_id))
+            .send(),
+    )
+    .await
+    .expect("response headers must not wait for the endless body")
+    .expect("authenticated request must succeed");
+
+    assert_eq!(response.status().as_u16(), 200);
+    assert!(response.headers().get("x-bsv-auth-signature").is_none());
+    let mut body = response.bytes_stream();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), body.next())
+        .await
+        .expect("first body bytes must stream without completion")
+        .expect("stream must remain open")
+        .expect("stream chunk must be readable");
+    assert_eq!(first.as_ref(), b"first\n");
 }

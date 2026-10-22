@@ -22,8 +22,9 @@ handshake endpoint this middleware implements. (BRC-103/104 supersede the older
 BRC-31 "Authrite" protocol, which this stack does NOT speak.) It enables both
 client and server to prove their identity through public key cryptography
 without shared secrets or session cookies. Each request is signed by the sender
-and verified by the receiver, and each response is signed in return, providing
-end-to-end authentication for every HTTP exchange.
+and verified by the receiver. Ordinary responses are signed in return; an
+explicit default-off extension also permits an independently authenticated
+streaming response without falsely labeling it as a complete BRC-104 response.
 
 The protocol is framework-agnostic: the same handshake and signature scheme works
 identically in the TypeScript Express middleware and in this Rust axum middleware.
@@ -102,6 +103,7 @@ let config = AuthMiddlewareConfigBuilder::new()
     .certificates_to_request(certificate_set)    // Optional: request certs from peers
     .trusted_certifiers(certifier_keys)           // Nonempty: engage certificate gate
     .certificate_authorizer(authorizer)           // Required with trusted certifiers
+    .allow_application_managed_responses(true)    // Optional: explicit signed-stream responses
     .session_manager(session_mgr)                // Optional: track authenticated sessions
     .on_certificates_received(callback)          // Optional: post-admission observation
     .log_level(tracing::Level::INFO)             // Optional: install default tracing subscriber
@@ -118,6 +120,7 @@ let config = AuthMiddlewareConfigBuilder::new()
 | `certificates_to_request` | `RequestedCertificateSet` | `None` | Certificate types to request from peers after handshake |
 | `trusted_certifiers` | `Vec<String>` | empty | Trusted certifier public keys; a nonempty set engages mandatory certificate admission |
 | `certificate_authorizer` | `CertificateAuthorizer` | `None` | Blocking async policy decision; required when `trusted_certifiers` is nonempty |
+| `allow_application_managed_responses` | `bool` | `false` | Permit an individual handler response carrying `ApplicationManagedResponse` to stream without complete-body BRC-104 response signing |
 | `session_manager` | `SessionManager` | `None` | Manages authenticated sessions for repeat connections |
 | `on_certificates_received` | `OnCertificatesReceived` | `None` | Post-admission async observation callback; it cannot grant or veto authority |
 | `log_level` | `tracing::Level` | `None` | When set, installs a default `tracing_subscriber::fmt` subscriber at that level |
@@ -141,8 +144,13 @@ The middleware implements the full BRC-103/104 mutual authentication handshake:
 4. **Handler receives identity** -- the `Authenticated` extractor provides the
    verified `identity_key` and optional `certificate_set` to route handlers.
 
-5. **Middleware signs response** -- before sending the response back, the
-   middleware signs it with the server's key, completing mutual authentication.
+5. **Middleware authenticates the response** -- normally it buffers and signs
+   the complete response with the server's key. If the layer explicitly permits
+   application-managed responses and the handler adds the
+   `ApplicationManagedResponse` extension, it instead returns the body without
+   collecting it. That opt-in is for independently authenticated protocols such
+   as signed SSE; it adds no BRC-104 response headers and does not weaken request
+   verification, session binding, certificate admission, or identity extraction.
 
 ## Certificate Exchange
 

@@ -8,10 +8,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{delete, get, post, put},
     Router,
 };
@@ -24,8 +24,10 @@ use bsv::auth::peer::Peer;
 use bsv::primitives::private_key::PrivateKey;
 use bsv::wallet::interfaces::{CertificateType, GetPublicKeyArgs, WalletInterface};
 use bsv_auth_axum_middleware::{
-    ActixTransport, AuthLayer, AuthMiddlewareConfigBuilder, Authenticated, OnCertificatesReceived,
+    ActixTransport, ApplicationManagedResponse, AuthLayer, AuthMiddlewareConfigBuilder,
+    Authenticated, OnCertificatesReceived,
 };
+use futures_util::{stream, StreamExt};
 use indexmap::IndexMap;
 
 use super::mock_wallet::MockWallet;
@@ -93,6 +95,7 @@ pub async fn create_test_server() -> String {
             let config = AuthMiddlewareConfigBuilder::new()
                 .wallet(server_wallet)
                 .allow_unauthenticated(false)
+                .allow_application_managed_responses(true)
                 .build()
                 .expect("failed to build middleware config");
             let layer = AuthLayer::from_config(config, peer, transport)
@@ -108,6 +111,10 @@ pub async fn create_test_server() -> String {
                 .route("/large-upload", post(handler_large_upload))
                 .route("/query-endpoint", get(handler_query))
                 .route("/custom-headers", get(handler_custom_headers))
+                .route(
+                    "/application-managed-stream",
+                    get(handler_application_managed_stream),
+                )
                 .layer(layer);
             let tokio_listener =
                 TcpListener::from_std(listener).expect("convert to tokio listener");
@@ -196,6 +203,18 @@ async fn handler_custom_headers(_auth: Authenticated, headers: HeaderMap) -> imp
         println!("  header: {name} = {value:?}");
     }
     axum::Json(serde_json::json!({"status": "headers received"}))
+}
+
+async fn handler_application_managed_stream(_auth: Authenticated) -> Response {
+    let first = stream::once(async { Ok::<_, std::convert::Infallible>("first\n") });
+    let never = stream::pending::<Result<&'static str, std::convert::Infallible>>();
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(first.chain(never)))
+        .unwrap();
+    response.extensions_mut().insert(ApplicationManagedResponse);
+    response
 }
 
 // ---------------------------------------------------------------------------

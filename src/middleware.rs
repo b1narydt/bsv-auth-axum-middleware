@@ -6,7 +6,9 @@
 //! 1. **Handshake** (`/.well-known/auth`) -- feed incoming AuthMessage to Peer,
 //!    wait for signed response, return with `x-bsv-auth-*` headers.
 //! 2. **Authenticated** (requests with `x-bsv-auth-*` headers) -- verify
-//!    request signature via Peer, call handler, buffer response, sign response.
+//!    request signature via Peer, call handler, and either buffer/sign the
+//!    response or pass through an explicitly opted-in application-managed
+//!    authenticated response.
 //! 3. **Unauthenticated** (no auth headers) -- reject with 401 when
 //!    `allow_unauthenticated` is false, or pass through with identity "unknown".
 
@@ -98,6 +100,22 @@ use crate::helpers::{build_auth_message, extract_auth_headers};
 use crate::payload::headers_from_map;
 use crate::transport::ActixTransport;
 
+/// Response extension marking a body as authenticated by an application-level
+/// protocol instead of an ordinary complete-body BRC-104 response signature.
+///
+/// The marker is honored only when
+/// [`AuthMiddlewareConfigBuilder::allow_application_managed_responses`](crate::config::AuthMiddlewareConfigBuilder::allow_application_managed_responses)
+/// is enabled. It changes response handling only: the middleware still verifies
+/// the complete BRC-104 request, binds it to the exact authenticated session,
+/// enforces the certificate gate, and injects the verified identity before the
+/// handler runs.
+///
+/// A handler using this marker is responsible for an independently reviewed
+/// response-authentication protocol. The middleware sends the body without
+/// collecting it and does not attach BRC-104 response-authentication headers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ApplicationManagedResponse;
+
 // ---------------------------------------------------------------------------
 // AuthLayer (tower Layer)
 // ---------------------------------------------------------------------------
@@ -110,6 +128,7 @@ pub struct AuthLayer<W: WalletInterface> {
     peer: Arc<Peer<W>>,
     transport: Arc<ActixTransport>,
     allow_unauthenticated: bool,
+    allow_application_managed_responses: bool,
     pub(crate) certificate_gate: Option<CertificateGate>,
     certificate_admission: CertificateAdmissionConfiguration,
 }
@@ -145,6 +164,7 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
             peer,
             transport,
             allow_unauthenticated,
+            allow_application_managed_responses: false,
             certificate_gate: None,
             certificate_admission,
         };
@@ -347,6 +367,7 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
             peer,
             transport,
             allow_unauthenticated: config.allow_unauthenticated,
+            allow_application_managed_responses: config.allow_application_managed_responses,
             certificate_gate,
             certificate_admission,
         };
@@ -367,6 +388,7 @@ where
             peer: self.peer.clone(),
             transport: self.transport.clone(),
             allow_unauthenticated: self.allow_unauthenticated,
+            allow_application_managed_responses: self.allow_application_managed_responses,
             certificate_gate: self.certificate_gate.clone(),
             certificate_admission: self.certificate_admission,
         }
@@ -384,6 +406,7 @@ pub struct AuthService<S, W: WalletInterface> {
     peer: Arc<Peer<W>>,
     transport: Arc<ActixTransport>,
     allow_unauthenticated: bool,
+    allow_application_managed_responses: bool,
     certificate_gate: Option<CertificateGate>,
     certificate_admission: CertificateAdmissionConfiguration,
 }
@@ -409,6 +432,7 @@ where
         let peer = self.peer.clone();
         let transport = self.transport.clone();
         let allow_unauth = self.allow_unauthenticated;
+        let allow_application_managed_responses = self.allow_application_managed_responses;
         let certificate_gate = self.certificate_gate.clone();
         let certificate_admission = self.certificate_admission;
 
@@ -579,7 +603,24 @@ where
                     let request = Request::from_parts(parts, Body::from(body_bytes.clone()));
                     let service_resp = inner.call(request).await?;
 
-                    // 6. Buffer response, sign, and return with auth headers
+                    // 6. An explicitly marked, independently authenticated
+                    // response may stream without complete-body buffering. The
+                    // opt-in is two-sided: the layer configuration permits the
+                    // capability and this individual response selects it.
+                    if allow_application_managed_responses
+                        && service_resp
+                            .extensions()
+                            .get::<ApplicationManagedResponse>()
+                            .is_some()
+                    {
+                        debug!(
+                            identity_key = %headers.identity_key,
+                            "returning application-managed authenticated response without BRC-104 response signing"
+                        );
+                        return Ok(service_resp);
+                    }
+
+                    // 7. Buffer response, sign, and return with auth headers.
                     Ok(handle_response_signing(service_resp, peer, &headers, &body_bytes).await)
                 }
                 None => {

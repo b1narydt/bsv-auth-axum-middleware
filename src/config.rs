@@ -71,6 +71,10 @@ impl<W: WalletInterface> std::fmt::Debug for AuthMiddlewareConfig<W> {
                 "certificate_authorizer",
                 &self.certificate_authorizer.is_some(),
             )
+            .field(
+                "allow_application_managed_responses",
+                &self.allow_application_managed_responses,
+            )
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -118,6 +122,15 @@ pub struct AuthMiddlewareConfig<W: WalletInterface> {
     /// Blocking admission callback required whenever certificate gating is
     /// engaged by a non-empty [`Self::trusted_certifiers`] set.
     pub certificate_authorizer: Option<Arc<CertificateAuthorizer>>,
+    /// Whether a handler may explicitly mark a response as independently
+    /// authenticated and bypass complete-body BRC-104 response signing.
+    ///
+    /// Defaults to `false`. Request verification, session binding, certificate
+    /// admission, and the [`crate::extractor::Authenticated`] extractor are
+    /// unchanged when this is enabled. Only a response carrying the
+    /// [`crate::middleware::ApplicationManagedResponse`] extension bypasses
+    /// buffering and response signing.
+    pub allow_application_managed_responses: bool,
     /// Optional verbosity for a default `tracing` subscriber.
     ///
     /// When `None` (the default), this crate does not install any tracing
@@ -170,6 +183,7 @@ pub struct AuthMiddlewareConfigBuilder<W: WalletInterface> {
     session_manager: Option<SessionManager>,
     on_certificates_received: Option<Arc<OnCertificatesReceived>>,
     certificate_authorizer: Option<Arc<CertificateAuthorizer>>,
+    allow_application_managed_responses: bool,
     log_level: Option<tracing::Level>,
 }
 
@@ -183,6 +197,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
     /// - `session_manager`: None
     /// - `on_certificates_received`: None
     /// - `certificate_authorizer`: None
+    /// - `allow_application_managed_responses`: false
     /// - `log_level`: None (caller owns tracing setup)
     pub fn new() -> Self {
         Self {
@@ -193,6 +208,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
             session_manager: None,
             on_certificates_received: None,
             certificate_authorizer: None,
+            allow_application_managed_responses: false,
             log_level: None,
         }
     }
@@ -249,6 +265,18 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
         self
     }
 
+    /// Permit handlers to opt individual responses out of complete-body
+    /// BRC-104 signing with [`crate::middleware::ApplicationManagedResponse`].
+    ///
+    /// This is intended for protocols such as authenticated SSE that sign their
+    /// own stream boundaries and transcript. Enabling the option does not bypass
+    /// request authentication, and unmarked responses remain ordinary signed
+    /// BRC-104 responses.
+    pub fn allow_application_managed_responses(mut self, value: bool) -> Self {
+        self.allow_application_managed_responses = value;
+        self
+    }
+
     /// Set the tracing verbosity for an optional default subscriber.
     ///
     /// Setting this field only records the desired level on the built config —
@@ -279,6 +307,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
             session_manager: self.session_manager,
             on_certificates_received: self.on_certificates_received,
             certificate_authorizer: self.certificate_authorizer,
+            allow_application_managed_responses: self.allow_application_managed_responses,
             log_level: self.log_level,
         };
 
@@ -646,6 +675,25 @@ mod tests {
             .build()
             .unwrap();
         assert!(config.certificate_authorizer.is_none());
+    }
+
+    #[test]
+    fn test_application_managed_responses_default_to_disabled() {
+        let config = AuthMiddlewareConfigBuilder::new()
+            .wallet(MockWallet)
+            .build()
+            .unwrap();
+        assert!(!config.allow_application_managed_responses);
+    }
+
+    #[test]
+    fn test_application_managed_responses_require_explicit_opt_in() {
+        let config = AuthMiddlewareConfigBuilder::new()
+            .wallet(MockWallet)
+            .allow_application_managed_responses(true)
+            .build()
+            .unwrap();
+        assert!(config.allow_application_managed_responses);
     }
 
     #[test]

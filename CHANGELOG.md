@@ -55,6 +55,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- Add a default-off `allow_application_managed_responses` capability and the
+  per-response `ApplicationManagedResponse` marker. The combination preserves
+  full BRC-104 request/session/certificate authentication while allowing an
+  independently authenticated streaming body to pass through without being
+  collected or mislabeled as an ordinary signed BRC-104 response.
+- Add a real BRC-authenticated endless-body regression proving that a marked
+  response reaches the client before body completion, while ordinary responses
+  remain signed by default.
+
 ## [0.1.1] - 2026-04-12
 
 ### Fixed

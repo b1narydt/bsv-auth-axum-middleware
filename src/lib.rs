@@ -23,5 +23,5 @@ pub use config::{
 pub use error::AuthMiddlewareError;
 pub use extractor::{Authenticated, AuthenticatedSession};
 pub use helpers::{extract_auth_headers, AuthHeaders};
-pub use middleware::{AuthLayer, AuthService};
+pub use middleware::{ApplicationManagedResponse, AuthLayer, AuthService};
 pub use transport::{ActixTransport, DEFAULT_PENDING_TIMEOUT};
