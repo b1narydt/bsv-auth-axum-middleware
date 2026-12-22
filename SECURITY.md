@@ -45,19 +45,35 @@ authentication on Axum routers:
     incremental global memory accounting (`max_total_buffered_bytes`),
     per-request/handshake/response size caps, read timeouts (`body_read_timeout`),
     and a concurrent body-reader cap (`max_concurrent_body_reads`).
-  - Untrusted `Content-Length` headers are never pre-reserved against the global
-    buffer budget; oversized declared lengths are rejected immediately with
-    `413` + `Connection: close`.
+  - Buffered response payloads transfer their `BufferBudget` reservation into
+    `Bytes::from_owner` so slow clients or Hyper write queues continue to count
+    against `max_total_buffered_bytes` until every response buffer reference is
+    actually dropped. Request bodies release their reservation once consumed or
+    dropped by the handler, and transient multi-frame flatten and signing
+    payload allocations are also accounted against the global budget.
+  - Untrusted `Content-Length` headers are parsed strictly per RFC 9110
+    (`1*DIGIT`), rejected when combined with `Transfer-Encoding` on requests,
+    and never pre-reserved against the global buffer budget; oversized declared
+    lengths are rejected immediately with `413` + `Connection: close` (except
+    empty `HEAD` responses, which preserve valid declared lengths).
   - Early request/handshake body-read rejections emit `Connection: close` so
     HTTP/1.1 peers do not desynchronize on unread request bytes.
   - Handshake pending-response slots are bounded (`MAX_PENDING_RESPONSES`),
     reject duplicate in-flight nonces, and release via RAII on error or drop.
   - Certificate waiter slots are bounded (`max_certificate_waiters`) and cleaned
     up via RAII on commit, rejection, timeout, cancellation, or session prune.
-- **Response header integrity:** Any handler-injected `x-bsv-auth*` headers and
-  stale `transfer-encoding` headers are stripped before attaching authoritative
-  middleware headers; duplicate, non-UTF-8, or control-character-tainted bound
-  response headers fail closed with a sanitized `500 ERR_RESPONSE_SIGNING_FAILED`.
+  - Standalone layers configure `SessionManager` with
+    `DEFAULT_STANDALONE_SEEN_NONCE_CAP` (`4_096`), bounding active-session
+    replay tracking memory even at full session capacity.
+- **Response header integrity & `x-bsv-auth` namespace reservation:**
+  - The entire `x-bsv-auth*` header prefix is reserved by the middleware. Any
+    handler-injected `x-bsv-auth*` response headers (and any unrecognized
+    `x-bsv-auth*` request headers) are stripped or rejected fail-closed so
+    authoritative BRC-104 headers can never be duplicated or spoofed.
+  - Stale `transfer-encoding` and duplicate, malformed, or mismatched
+    `content-length` headers are stripped before attaching authoritative
+    middleware headers; duplicate, non-UTF-8, or control-character-tainted bound
+    response headers fail closed with a sanitized `500 ERR_RESPONSE_SIGNING_FAILED`.
 - **No secret leakage:** `Debug` implementations on `AuthMiddlewareConfig`,
   `AuthLayer`, `AuthService`, `AxumTransport`, `CertificateGate`, and
   `Authenticated` redact raw keys, payloads, and certificate contents; internal

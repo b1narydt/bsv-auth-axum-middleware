@@ -10,7 +10,10 @@ use bsv::auth::types::{AuthMessage, MessageType};
 use bsv::primitives::public_key::PublicKey;
 
 use crate::error::AuthMiddlewareError;
-use crate::payload::contains_unsafe_header_char;
+use crate::payload::{
+    contains_unsafe_header_char, is_bound_request_header, locale_compare_header_name,
+    normalize_content_type_borrowed, HeaderNameSet,
+};
 
 /// Maximum allowed length (in hex characters) for `x-bsv-auth-signature`.
 const MAX_SIGNATURE_HEX_LEN: usize = 2048;
@@ -197,20 +200,30 @@ pub fn extract_auth_headers(headers: &HeaderMap) -> Option<AuthHeaders> {
     })
 }
 
-/// Single-pass strict extraction and pre-validation of `x-bsv-auth-*` headers,
-/// returning pre-decoded `request_id_bytes` and `signature_bytes` plus
-/// canonical lowercase `identity_key`.
-pub(crate) fn extract_validated_auth_headers_strict(
+/// Validated `x-bsv-auth-*` headers paired with sorted borrowed BRC-104 bound
+/// request headers extracted in a single pass.
+pub(crate) type ExtractedAuthAndBoundHeaders<'a> = (ValidatedAuthHeaders, Vec<(&'a str, &'a str)>);
+
+/// Single-pass strict extraction and pre-validation of both `x-bsv-auth-*`
+/// headers and signed BRC-104 bound headers (`content-type`, `authorization`,
+/// `x-bsv-*`), returning pre-decoded `request_id_bytes`/`signature_bytes`,
+/// canonical lowercase `identity_key`, and sorted borrowed `(name, value)`
+/// bound header pairs.
+///
+/// When zero `x-bsv-auth*` headers are present, returns `Ok(None)` without
+/// rejecting unbound or non-auth headers on unauthenticated passthrough paths.
+pub(crate) fn extract_validated_auth_and_bound_headers(
     headers: &HeaderMap,
-) -> Result<Option<ValidatedAuthHeaders>, AuthMiddlewareError> {
-    extract_validated_auth_headers_strict_inner(headers, false)
+) -> Result<Option<ExtractedAuthAndBoundHeaders<'_>>, AuthMiddlewareError> {
+    extract_validated_auth_headers_strict_inner(headers, false, true)
 }
 
 #[allow(clippy::too_many_lines)]
 fn extract_validated_auth_headers_strict_inner(
     headers: &HeaderMap,
     keep_signature_hex: bool,
-) -> Result<Option<ValidatedAuthHeaders>, AuthMiddlewareError> {
+    collect_bound: bool,
+) -> Result<Option<ExtractedAuthAndBoundHeaders<'_>>, AuthMiddlewareError> {
     const BIT_VERSION: u8 = 1 << 0;
     const BIT_IDENTITY: u8 = 1 << 1;
     const BIT_NONCE: u8 = 1 << 2;
@@ -219,8 +232,12 @@ fn extract_validated_auth_headers_strict_inner(
     const BIT_REQUEST_ID: u8 = 1 << 5;
 
     let mut seen_mask: u8 = 0;
-    let mut seen_other: Vec<&str> = Vec::new();
+    let mut seen_other = HeaderNameSet::new();
     let mut has_any_auth_header = false;
+
+    let mut signed_bound: Vec<(&str, &str)> = Vec::new();
+    let mut seen_bound = HeaderNameSet::new();
+    let mut bound_err: Option<AuthMiddlewareError> = None;
 
     let mut version: Option<&str> = None;
     let mut identity_key: Option<&str> = None;
@@ -233,6 +250,34 @@ fn extract_validated_auth_headers_strict_inner(
         // `http::HeaderName::as_str()` is guaranteed lowercase ASCII.
         let lower = name.as_str();
         if !lower.starts_with("x-bsv-auth") {
+            if collect_bound && bound_err.is_none() && is_bound_request_header(lower) {
+                match value.to_str() {
+                    Err(_) => {
+                        bound_err = Some(AuthMiddlewareError::MalformedRequest(format!(
+                            "non-UTF-8 value for bound header: {lower}"
+                        )));
+                    }
+                    Ok(val) if contains_unsafe_header_char(val) => {
+                        bound_err = Some(AuthMiddlewareError::MalformedRequest(format!(
+                            "unsafe control character in bound header: {lower}"
+                        )));
+                    }
+                    Ok(val) => {
+                        if !seen_bound.insert(lower) {
+                            bound_err = Some(AuthMiddlewareError::MalformedRequest(format!(
+                                "duplicate bound request header: {lower}"
+                            )));
+                        } else {
+                            let normalized = if lower == "content-type" {
+                                normalize_content_type_borrowed(val)
+                            } else {
+                                val
+                            };
+                            signed_bound.push((lower, normalized));
+                        }
+                    }
+                }
+            }
             continue;
         }
         has_any_auth_header = true;
@@ -274,12 +319,11 @@ fn extract_validated_auth_headers_strict_inner(
                 BIT_REQUEST_ID
             }
             _ => {
-                if seen_other.contains(&lower) {
+                if !seen_other.insert(lower) {
                     return Err(AuthMiddlewareError::MalformedRequest(format!(
                         "duplicate auth header: {lower}"
                     )));
                 }
-                seen_other.push(lower);
                 0
             }
         };
@@ -296,6 +340,10 @@ fn extract_validated_auth_headers_strict_inner(
 
     if !has_any_auth_header {
         return Ok(None);
+    }
+
+    if let Some(err) = bound_err {
+        return Err(err);
     }
 
     let version = version.ok_or_else(|| {
@@ -366,23 +414,30 @@ fn extract_validated_auth_headers_strict_inner(
         )
     })?;
 
-    Ok(Some(ValidatedAuthHeaders {
-        headers: AuthHeaders {
-            version: version.to_string(),
-            // Canonicalize identity_key to lowercase ASCII hex to prevent case-aliasing.
-            identity_key: identity_key.to_ascii_lowercase(),
-            nonce: nonce.to_string(),
-            your_nonce: your_nonce.to_string(),
-            signature: if keep_signature_hex {
-                signature.to_string()
-            } else {
-                String::new()
+    if collect_bound {
+        signed_bound.sort_by(|(a, _), (b, _)| locale_compare_header_name(a, b));
+    }
+
+    Ok(Some((
+        ValidatedAuthHeaders {
+            headers: AuthHeaders {
+                version: version.to_string(),
+                // Canonicalize identity_key to lowercase ASCII hex to prevent case-aliasing.
+                identity_key: identity_key.to_ascii_lowercase(),
+                nonce: nonce.to_string(),
+                your_nonce: your_nonce.to_string(),
+                signature: if keep_signature_hex {
+                    signature.to_string()
+                } else {
+                    String::new()
+                },
+                request_id: request_id.to_string(),
             },
-            request_id: request_id.to_string(),
+            request_id_bytes,
+            signature_bytes,
         },
-        request_id_bytes,
-        signature_bytes,
-    }))
+        signed_bound,
+    )))
 }
 
 /// Strictly extract and pre-validate BRC-104 `x-bsv-auth-*` headers before
@@ -403,7 +458,8 @@ fn extract_validated_auth_headers_strict_inner(
 pub fn extract_auth_headers_strict(
     headers: &HeaderMap,
 ) -> Result<Option<AuthHeaders>, AuthMiddlewareError> {
-    extract_validated_auth_headers_strict_inner(headers, true).map(|opt| opt.map(|v| v.headers))
+    extract_validated_auth_headers_strict_inner(headers, true, false)
+        .map(|opt| opt.map(|(v, _)| v.headers))
 }
 
 /// Construct an `AuthMessage` from request details, body bytes, and extracted headers.

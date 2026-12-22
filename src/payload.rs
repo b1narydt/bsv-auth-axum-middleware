@@ -101,7 +101,7 @@ fn write_len_varint(buf: &mut Vec<u8>, len: usize) {
 /// `multipart/form-data` per BRC-118; strips `;...` parameters and trims for
 /// all other media types.
 #[must_use]
-fn normalize_content_type_borrowed(raw: &str) -> &str {
+pub(crate) fn normalize_content_type_borrowed(raw: &str) -> &str {
     let media_type = raw.split(';').next().unwrap_or("").trim();
     if media_type.eq_ignore_ascii_case("multipart/form-data") {
         raw.trim()
@@ -370,6 +370,46 @@ pub fn headers_from_map(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Hybrid duplicate-header-name tracker that avoids `HashSet` heap allocation
+/// on normal requests (`<= 16` bound headers) and upgrades automatically to
+/// `HashSet` above that threshold so adversarial requests with hundreds of
+/// distinct bound headers stay O(N).
+pub(crate) enum HeaderNameSet<'a> {
+    Small(Vec<&'a str>),
+    Large(HashSet<&'a str>),
+}
+
+impl<'a> HeaderNameSet<'a> {
+    const SPILL_THRESHOLD: usize = 16;
+
+    pub(crate) fn new() -> Self {
+        Self::Small(Vec::new())
+    }
+
+    /// Returns `true` if `name` was newly inserted, `false` if already seen.
+    pub(crate) fn insert(&mut self, name: &'a str) -> bool {
+        match self {
+            Self::Small(vec) => {
+                if vec.contains(&name) {
+                    return false;
+                }
+                if vec.len() >= Self::SPILL_THRESHOLD {
+                    let mut set = HashSet::with_capacity(vec.len() * 2);
+                    for existing in vec.drain(..) {
+                        set.insert(existing);
+                    }
+                    set.insert(name);
+                    *self = Self::Large(set);
+                } else {
+                    vec.push(name);
+                }
+                true
+            }
+            Self::Large(set) => set.insert(name),
+        }
+    }
+}
+
 /// Single-pass zero-allocation extraction and strict validation of bound
 /// BRC-104 request headers (`content-type`, `authorization`, `x-bsv-*`).
 ///
@@ -383,7 +423,8 @@ pub(crate) fn extract_and_validate_bound_request_headers(
     headers: &HeaderMap,
 ) -> Result<Vec<(&str, &str)>, AuthMiddlewareError> {
     let mut signed: Vec<(&str, &str)> = Vec::new();
-    let mut seen_auth: Vec<&str> = Vec::new();
+    let mut seen_signed = HeaderNameSet::new();
+    let mut seen_auth = HeaderNameSet::new();
 
     for (k, v) in headers {
         // `http::HeaderName::as_str()` is guaranteed lowercase ASCII.
@@ -402,14 +443,13 @@ pub(crate) fn extract_and_validate_bound_request_headers(
             )));
         }
         if name.starts_with("x-bsv-auth") {
-            if seen_auth.contains(&name) {
+            if !seen_auth.insert(name) {
                 return Err(AuthMiddlewareError::MalformedRequest(format!(
                     "duplicate bound request header: {name}"
                 )));
             }
-            seen_auth.push(name);
         } else {
-            if signed.iter().any(|(existing, _)| *existing == name) {
+            if !seen_signed.insert(name) {
                 return Err(AuthMiddlewareError::MalformedRequest(format!(
                     "duplicate bound request header: {name}"
                 )));
@@ -482,12 +522,13 @@ pub fn try_serialize_from_http_response(
     body: &[u8],
 ) -> Result<Vec<u8>, AuthMiddlewareError> {
     let mut bound: Vec<(&str, &str)> = Vec::new();
+    let mut seen = HeaderNameSet::new();
     for (k, v) in headers {
         let name = k.as_str();
         if !is_bound_response_header(name) {
             continue;
         }
-        if bound.iter().any(|(existing, _)| *existing == name) {
+        if !seen.insert(name) {
             return Err(AuthMiddlewareError::ResponseSigningFailed(format!(
                 "duplicate bound response header: {name}"
             )));

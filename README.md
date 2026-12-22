@@ -135,10 +135,11 @@ let _ = config.try_init_tracing();
 | `session_manager` | `SessionManager` | `None` | Session manager wired automatically by `AuthLayer::from_config_standalone` |
 | `on_certificates_received` | `OnCertificatesReceived` | `None` | Post-admission async observation callback; it cannot grant or veto authority |
 | `allow_application_managed_responses` | `bool` | `false` | Enables two-sided opt-out of buffered response signing via the `ApplicationManagedResponse` response extension |
+| `insert_owned_authenticated_extension` | `bool` | `true` | Inserts owned `Authenticated` into request extensions alongside zero-copy `AuthenticatedRef` (set `false` on certificate-heavy hot paths that only use `AuthenticatedRef` or the `Authenticated` extractor) |
 | `max_request_bytes` | `usize` | `8 MiB` | Maximum authenticated request body size (`413 ERR_PAYLOAD_TOO_LARGE`) |
 | `max_handshake_bytes` | `usize` | `1 MiB` | Maximum `/.well-known/auth` body size (`413 ERR_PAYLOAD_TOO_LARGE`) |
 | `max_response_bytes` | `usize` | `8 MiB` | Maximum signed response body size (emits signed `413 ERR_RESPONSE_TOO_LARGE`) |
-| `max_total_buffered_bytes` | `usize` | `64 MiB` | Global incremental concurrent buffered body budget (`503 ERR_AUTH_CAPACITY`) |
+| `max_total_buffered_bytes` | `usize` | `64 MiB` | Global incremental concurrent buffered body budget (`503 ERR_AUTH_CAPACITY`); held via `Bytes::from_owner` until buffered frames are dropped |
 | `max_concurrent_body_reads` | `usize` | `1_000` | Maximum concurrent in-flight body readers (`503 ERR_AUTH_CAPACITY`) |
 | `body_read_timeout` | `Duration` | `30s` | Maximum time spent reading a request or handshake body (`408 ERR_REQUEST_TIMEOUT`) |
 | `certificate_wait_timeout` | `Duration` | `0s` | Optional bounded wait duration for racing requests while a session's certificate decision is pending |
@@ -148,7 +149,9 @@ let _ = config.try_init_tracing();
 `AuthMiddlewareConfigBuilder::build()` validates that all size/count/duration
 limits are non-zero (except `certificate_wait_timeout`, where `Duration::ZERO`
 disables waiting) and that `max_total_buffered_bytes` is at least as large as
-`max_request_bytes`, `max_handshake_bytes`, and `max_response_bytes`.
+`max_request_bytes`, `max_handshake_bytes`, and `max_response_bytes`. Note that
+the entire `x-bsv-auth*` header prefix is reserved by the middleware for
+protocol use (application headers must not use this prefix).
 
 ### Axum Layer Ordering, Public Routes, CORS, Compression & Rate Limiting
 

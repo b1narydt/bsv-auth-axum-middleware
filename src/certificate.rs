@@ -100,7 +100,7 @@ const COLD_DASHMAP_SHARDS: usize = 8;
 const HOT_DASHMAP_SHARDS: usize = 16;
 
 /// Truncate `input` to at most `max_bytes` bytes on a valid UTF-8 boundary.
-fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_utf8(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {
         return input.to_string();
     }
@@ -169,6 +169,15 @@ pub(crate) enum SessionWaitOutcome {
     TimedOut,
 }
 
+/// Private proof witness returned by
+/// [`CertificateGate::validate_session_certificates_context`] and consumed by
+/// [`CertificateGate::register_authorized_session_batch`] so structural policy
+/// and certifier signature validation run once, before the application
+/// authorizer.
+pub(crate) struct ValidatedSessionBatch {
+    _private: (),
+}
+
 struct ActiveWaiterGuard<'a> {
     counter: &'a AtomicUsize,
 }
@@ -205,6 +214,9 @@ impl Drop for ActiveWaiterGuard<'_> {
 struct SessionWaiterSlot {
     notify: Notify,
     waiters: AtomicUsize,
+    /// Set by eviction/pruning before waking waiters so they terminate
+    /// immediately instead of re-inserting a fresh slot for a dead session.
+    aborted: AtomicBool,
 }
 
 impl SessionWaiterSlot {
@@ -212,7 +224,13 @@ impl SessionWaiterSlot {
         Self {
             notify: Notify::new(),
             waiters: AtomicUsize::new(0),
+            aborted: AtomicBool::new(false),
         }
+    }
+
+    fn abort_and_notify(&self) {
+        self.aborted.store(true, Ordering::Release);
+        self.notify.notify_waiters();
     }
 }
 
@@ -367,6 +385,14 @@ struct RecordedRejection {
     reason: String,
 }
 
+/// Strictly monotonic sequence counter paired with the FIFO eviction queue
+/// under one mutex so stale rejections can never overwrite newer ones or
+/// break FIFO ordering.
+struct RejectionOrderState {
+    next_seq: u64,
+    order: VecDeque<(u64, String)>,
+}
+
 struct CertificateGateInner {
     pending: DashMap<String, PendingObservation>,
     validated: DashMap<String, ValidatedObservation>,
@@ -378,8 +404,7 @@ struct CertificateGateInner {
     next_session_seq: AtomicU64,
     session_waiters: DashMap<String, Arc<SessionWaiterSlot>>,
     session_rejections: DashMap<String, RecordedRejection>,
-    session_rejection_order: std::sync::Mutex<VecDeque<(u64, String)>>,
-    next_rejection_seq: AtomicU64,
+    session_rejection_order: std::sync::Mutex<RejectionOrderState>,
     active_waiters: AtomicUsize,
     policy: Option<Arc<CertificateValidationPolicy>>,
     admission: tokio::sync::Mutex<()>,
@@ -511,7 +536,17 @@ impl ProvisionalSessionBatch {
                 *batch = Some(SessionCertificateBatch::Committed);
                 self.armed = false;
                 drop(batch);
-                self.gate.session_rejections.remove(&self.session_nonce);
+                // Serialize rejection cleanup with `record_session_rejection`
+                // so a concurrent rejection attempt cannot insert a stale
+                // entry after this session has committed.
+                {
+                    let _order = self
+                        .gate
+                        .session_rejection_order
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    self.gate.session_rejections.remove(&self.session_nonce);
+                }
                 if let Some((_, slot)) = self.gate.session_waiters.remove(&self.session_nonce) {
                     slot.notify.notify_waiters();
                 }
@@ -586,8 +621,10 @@ impl CertificateGate {
                 next_session_seq: AtomicU64::new(1),
                 session_waiters: DashMap::with_shard_amount(COLD_DASHMAP_SHARDS),
                 session_rejections: DashMap::with_shard_amount(COLD_DASHMAP_SHARDS),
-                session_rejection_order: std::sync::Mutex::new(VecDeque::new()),
-                next_rejection_seq: AtomicU64::new(1),
+                session_rejection_order: std::sync::Mutex::new(RejectionOrderState {
+                    next_seq: 1,
+                    order: VecDeque::new(),
+                }),
                 active_waiters: AtomicUsize::new(0),
                 policy,
                 admission: tokio::sync::Mutex::new(()),
@@ -760,18 +797,18 @@ impl CertificateGate {
             shrink_order_queue(&mut order);
         }
         {
-            let mut order = self
+            let mut state = self
                 .inner
                 .session_rejection_order
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            order.retain(|(seq, nonce)| {
+            state.order.retain(|(seq, nonce)| {
                 self.inner
                     .session_rejections
                     .get(nonce)
                     .is_some_and(|rec| rec.seq == *seq)
             });
-            shrink_order_queue(&mut order);
+            shrink_order_queue(&mut state.order);
         }
     }
 
@@ -796,7 +833,7 @@ impl CertificateGate {
                 {
                     self.inner.session_rejections.remove(&old_nonce);
                     if let Some((_, slot)) = self.inner.session_waiters.remove(&old_nonce) {
-                        slot.notify.notify_waiters();
+                        slot.abort_and_notify();
                     }
                 }
             } else {
@@ -813,7 +850,7 @@ impl CertificateGate {
                 self.inner.sessions.remove(&old_nonce);
                 self.inner.session_rejections.remove(&old_nonce);
                 if let Some((_, slot)) = self.inner.session_waiters.remove(&old_nonce) {
-                    slot.notify.notify_waiters();
+                    slot.abort_and_notify();
                 }
             }
         }
@@ -825,7 +862,7 @@ impl CertificateGate {
     // was installed after this sweep's snapshot.
     async fn prune_sessions_using<F, Fut>(&self, mut active_identity: F)
     where
-        F: FnMut(String) -> Fut,
+        F: FnMut(Arc<str>) -> Fut,
         Fut: std::future::Future<Output = Option<String>>,
     {
         if self.inner.sessions.is_empty()
@@ -839,38 +876,44 @@ impl CertificateGate {
             return;
         }
 
-        let mut unique_nonces: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut unique_nonces: Vec<Arc<str>> = Vec::new();
+        let mut seen: HashSet<Arc<str>> = HashSet::new();
 
-        let session_snapshots: HashMap<String, Arc<SessionCertificates>> = self
+        let session_snapshots: HashMap<Arc<str>, Arc<SessionCertificates>> = self
             .inner
             .sessions
             .iter()
             .map(|entry| {
-                let key = entry.key().clone();
-                if seen.insert(key.clone()) {
-                    unique_nonces.push(key.clone());
+                let key: Arc<str> = Arc::from(entry.key().as_str());
+                if seen.insert(Arc::clone(&key)) {
+                    unique_nonces.push(Arc::clone(&key));
                 }
                 (key, entry.value().clone())
             })
             .collect();
 
         for entry in &self.inner.session_rejections {
-            let key = entry.key().clone();
-            if seen.insert(key.clone()) {
-                unique_nonces.push(key);
+            if !seen.contains(entry.key().as_str()) {
+                let key: Arc<str> = Arc::from(entry.key().as_str());
+                if seen.insert(Arc::clone(&key)) {
+                    unique_nonces.push(key);
+                }
             }
         }
 
-        let waiter_snapshots: HashMap<String, Arc<SessionWaiterSlot>> = self
+        let waiter_snapshots: HashMap<Arc<str>, Arc<SessionWaiterSlot>> = self
             .inner
             .session_waiters
             .iter()
             .map(|entry| {
-                let key = entry.key().clone();
-                if seen.insert(key.clone()) {
-                    unique_nonces.push(key.clone());
-                }
+                let key: Arc<str> = if let Some(existing) = seen.get(entry.key().as_str()) {
+                    Arc::clone(existing)
+                } else {
+                    let fresh: Arc<str> = Arc::from(entry.key().as_str());
+                    seen.insert(Arc::clone(&fresh));
+                    unique_nonces.push(Arc::clone(&fresh));
+                    fresh
+                };
                 (key, entry.value().clone())
             })
             .collect();
@@ -881,30 +924,33 @@ impl CertificateGate {
         let total_chunks = chunks.len();
         for (chunk_idx, chunk) in chunks.enumerate() {
             for nonce in chunk {
-                let live_id = active_identity(nonce.clone()).await;
+                let live_id = active_identity(Arc::clone(nonce)).await;
                 if let Some(record) = session_snapshots.get(nonce) {
                     let still_matches = live_id
                         .as_deref()
                         .is_some_and(|id| id.eq_ignore_ascii_case(&record.identity_key));
-                    if !still_matches {
-                        self.inner
+                    if !still_matches
+                        && self
+                            .inner
                             .sessions
-                            .remove_if(nonce, |_, current| Arc::ptr_eq(current, record));
-                        self.inner.session_rejections.remove(nonce);
-                        if let Some((_, slot)) = self.inner.session_waiters.remove(nonce) {
-                            slot.notify.notify_waiters();
+                            .remove_if(nonce.as_ref(), |_, current| Arc::ptr_eq(current, record))
+                            .is_some()
+                    {
+                        self.inner.session_rejections.remove(nonce.as_ref());
+                        if let Some((_, slot)) = self.inner.session_waiters.remove(nonce.as_ref()) {
+                            slot.abort_and_notify();
                         }
                     }
                 } else if live_id.is_none() {
-                    self.inner.session_rejections.remove(nonce);
+                    self.inner.session_rejections.remove(nonce.as_ref());
                     if let Some(slot) = waiter_snapshots.get(nonce) {
                         if self
                             .inner
                             .session_waiters
-                            .remove_if(nonce, |_, current| Arc::ptr_eq(current, slot))
+                            .remove_if(nonce.as_ref(), |_, current| Arc::ptr_eq(current, slot))
                             .is_some()
                         {
-                            slot.notify.notify_waiters();
+                            slot.abort_and_notify();
                         }
                     }
                 }
@@ -957,27 +1003,46 @@ impl CertificateGate {
         self.prune_sessions(peer).await;
     }
 
+    /// Lock-free check whether any committed certificate batch exists for
+    /// `session_nonce` (regardless of identity key).
+    #[must_use]
+    fn is_any_committed_for_session(&self, session_nonce: &str) -> bool {
+        self.inner
+            .sessions
+            .get(session_nonce)
+            .is_some_and(|session| session.committed.get().is_some())
+    }
+
     /// Record a terminal authorizer rejection for a session and wake any
     /// racing general requests waiting on its certificate decision.
     ///
+    /// No-ops if `session_nonce` already has a committed certificate batch so
+    /// duplicate or racing proof attempts can never taint an admitted session.
     /// Enforces a hard [`MAX_SESSION_REJECTIONS`] FIFO cap and truncates each
     /// stored reason to [`MAX_REJECTION_REASON_BYTES`] on a UTF-8 boundary so
     /// rejection floods cannot grow RAM without bound.
     pub(crate) fn record_session_rejection(&self, session_nonce: &str, reason: String) {
+        if self.is_any_committed_for_session(session_nonce) {
+            return;
+        }
         let reason = truncate_utf8(&reason, MAX_REJECTION_REASON_BYTES);
-        let seq = self
-            .inner
-            .next_rejection_seq
-            .fetch_add(1, Ordering::Relaxed);
         {
-            let mut order = self
+            let mut state = self
                 .inner
                 .session_rejection_order
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Re-check under `session_rejection_order` so this is strictly
+            // linearized with `ProvisionalSessionBatch::promote()`.
+            if self.is_any_committed_for_session(session_nonce) {
+                return;
+            }
+            let seq = state.next_seq;
+            state.next_seq = state.next_seq.wrapping_add(1);
+
             if !self.inner.session_rejections.contains_key(session_nonce) {
                 while self.inner.session_rejections.len() >= MAX_SESSION_REJECTIONS {
-                    if let Some((old_seq, old_nonce)) = order.pop_front() {
+                    if let Some((old_seq, old_nonce)) = state.order.pop_front() {
                         self.inner
                             .session_rejections
                             .remove_if(&old_nonce, |_, rec| rec.seq == old_seq);
@@ -998,15 +1063,15 @@ impl CertificateGate {
             self.inner
                 .session_rejections
                 .insert(session_nonce.to_string(), RecordedRejection { seq, reason });
-            order.push_back((seq, session_nonce.to_string()));
-            if order.len() > MAX_SESSION_REJECTIONS.saturating_mul(2) {
-                order.retain(|(entry_seq, nonce)| {
+            state.order.push_back((seq, session_nonce.to_string()));
+            if state.order.len() > MAX_SESSION_REJECTIONS.saturating_mul(2) {
+                state.order.retain(|(entry_seq, nonce)| {
                     self.inner
                         .session_rejections
                         .get(nonce)
                         .is_some_and(|rec| rec.seq == *entry_seq)
                 });
-                shrink_order_queue(&mut order);
+                shrink_order_queue(&mut state.order);
             }
         }
         if let Some((_, slot)) = self.inner.session_waiters.remove(session_nonce) {
@@ -1063,6 +1128,9 @@ impl CertificateGate {
             if let Some(rejection) = self.inner.session_rejections.get(session_nonce) {
                 return Ok(SessionWaitOutcome::Rejected(rejection.reason.clone()));
             }
+            if slot.aborted.load(Ordering::Acquire) {
+                return Ok(SessionWaitOutcome::TimedOut);
+            }
 
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 // Final check right after deadline expiry.
@@ -1072,6 +1140,18 @@ impl CertificateGate {
                 if let Some(rejection) = self.inner.session_rejections.get(session_nonce) {
                     return Ok(SessionWaitOutcome::Rejected(rejection.reason.clone()));
                 }
+                return Ok(SessionWaitOutcome::TimedOut);
+            }
+
+            // Re-check terminal states before checking `aborted` so a genuine
+            // commit or rejection that raced with eviction/pruning is never lost.
+            if self.is_committed_for_session(session_nonce, identity_key) {
+                return Ok(SessionWaitOutcome::Committed);
+            }
+            if let Some(rejection) = self.inner.session_rejections.get(session_nonce) {
+                return Ok(SessionWaitOutcome::Rejected(rejection.reason.clone()));
+            }
+            if slot.aborted.load(Ordering::Acquire) {
                 return Ok(SessionWaitOutcome::TimedOut);
             }
         }
@@ -1120,21 +1200,17 @@ impl CertificateGate {
             .map(|certs| certs.to_vec())
     }
 
-    /// Stage the locally validated batch while the SDK's blocking authorizer
-    /// still holds this session in `Pending` state.
+    /// Validate structural policy, retained requested field keys, and
+    /// certifier signatures for `context` BEFORE invoking the application's
+    /// blocking `certificate_authorizer`.
     ///
-    /// The returned attempt-owned guard is registered with the SDK, which
-    /// promotes it under the session write lock only when acceptance becomes
-    /// terminal. Cancellation, rejection, or timeout drops the guard and rolls
-    /// back only this provisional owner.
-    async fn stage_authorized_session_batch<W>(
+    /// Returns a private [`ValidatedSessionBatch`] witness consumed by
+    /// [`Self::register_authorized_session_batch`] so valid certificates are
+    /// never verified twice.
+    pub(crate) async fn validate_session_certificates_context(
         &self,
-        peer: &bsv::auth::peer::Peer<W>,
         context: &bsv::auth::CertificateAuthorizationContext,
-    ) -> Result<ProvisionalSessionBatch, bsv::auth::error::AuthError>
-    where
-        W: bsv::wallet::interfaces::WalletInterface + Clone + 'static,
-    {
+    ) -> Result<ValidatedSessionBatch, bsv::auth::error::AuthError> {
         use bsv::auth::error::AuthError;
         let reject = || {
             AuthError::CertificateValidation(
@@ -1143,9 +1219,9 @@ impl CertificateGate {
             )
         };
         let policy = self.inner.policy.as_ref().ok_or_else(reject)?;
-        // An empty batch is staged like any other: the SDK routes it here only
-        // for a session that still requires certificates, and the blocking
-        // authorizer has already accepted it (certificate-less admission).
+        // An empty batch passes structural checks here so the application's
+        // blocking authorizer can explicitly accept or reject certificate-less
+        // admission on a session that requested certificates.
         let requested = context.requested_certificates.as_ref().ok_or_else(reject)?;
 
         // The SDK decrypts supplied keys on the nonempty path, but does not
@@ -1169,6 +1245,33 @@ impl CertificateGate {
                 .await
                 .map_err(|_| reject())?;
         }
+
+        Ok(ValidatedSessionBatch { _private: () })
+    }
+
+    /// Stage the locally validated batch while the SDK's blocking authorizer
+    /// still holds this session in `Pending` state.
+    ///
+    /// The returned attempt-owned guard is registered with the SDK, which
+    /// promotes it under the session write lock only when acceptance becomes
+    /// terminal. Cancellation, rejection, or timeout drops the guard and rolls
+    /// back only this provisional owner.
+    async fn stage_authorized_session_batch<W>(
+        &self,
+        peer: &bsv::auth::peer::Peer<W>,
+        context: &bsv::auth::CertificateAuthorizationContext,
+        _validated: ValidatedSessionBatch,
+    ) -> Result<ProvisionalSessionBatch, bsv::auth::error::AuthError>
+    where
+        W: bsv::wallet::interfaces::WalletInterface + Clone + 'static,
+    {
+        use bsv::auth::error::AuthError;
+        let reject = || {
+            AuthError::CertificateValidation(
+                "certificate response is not bound to the pending authenticated session"
+                    .to_string(),
+            )
+        };
 
         // The context is SDK-created from its selected session. Bind the local
         // record to that same still-live authenticated session before commit.
@@ -1291,11 +1394,14 @@ impl CertificateGate {
         &self,
         peer: &bsv::auth::peer::Peer<W>,
         context: &bsv::auth::CertificateAuthorizationContext,
+        validated: ValidatedSessionBatch,
     ) -> Result<(), bsv::auth::error::AuthError>
     where
         W: bsv::wallet::interfaces::WalletInterface + Clone + 'static,
     {
-        let provisional = self.stage_authorized_session_batch(peer, context).await?;
+        let provisional = self
+            .stage_authorized_session_batch(peer, context, validated)
+            .await?;
         context.register_certificate_admission_commit(move || provisional.promote())
     }
 
@@ -1881,7 +1987,7 @@ mod tests {
         );
 
         gate.prune_sessions_using(|nonce| {
-            std::future::ready(if nonce == "live-session" {
+            std::future::ready(if nonce.as_ref() == "live-session" {
                 Some("02aa".to_string())
             } else {
                 None
@@ -2311,5 +2417,151 @@ mod tests {
         let result = tokio::time::timeout(Duration::from_secs(2), task).await;
         assert!(result.is_ok(), "task should have completed");
         assert!(result.unwrap().is_ok(), "task should not have panicked");
+    }
+
+    #[tokio::test]
+    async fn wait_for_session_decision_exits_promptly_on_prune_instead_of_spinning() {
+        // P1-2: When a session is pruned while a waiter is suspended, the waiter
+        // must observe `aborted` and return `TimedOut` immediately rather than
+        // re-inserting a fresh slot and sleeping for the full 10-second timeout.
+        let gate = CertificateGate::new();
+        let gate_clone = gate.clone();
+        let waiter = tokio::spawn(async move {
+            gate_clone
+                .wait_for_session_decision("pruned-session", "02aaaa", Duration::from_secs(10), 16)
+                .await
+        });
+
+        // Wait until the waiter registers in `session_waiters`.
+        let reg_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !gate.inner.session_waiters.contains_key("pruned-session")
+            && tokio::time::Instant::now() < reg_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(gate.inner.session_waiters.contains_key("pruned-session"));
+
+        let start = tokio::time::Instant::now();
+        gate.prune_sessions_using(|_nonce| async { None }).await;
+
+        let outcome = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must exit promptly after prune instead of spinning to deadline")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, SessionWaitOutcome::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "waiter took {:?} after prune",
+            start.elapsed()
+        );
+        assert!(gate.inner.session_waiters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn record_session_rejection_noops_for_committed_session_and_preserves_fifo() {
+        // P1-3 & P1-4:
+        // 1. A committed session can never be tainted by a late/racing `record_session_rejection`.
+        let gate = CertificateGate::new();
+        let record = Arc::new(SessionCertificates::new_empty("02aabb", 1));
+        let _ = record.committed.set(Arc::from([]));
+        gate.inner
+            .sessions
+            .insert("committed-nonce".to_string(), record);
+
+        gate.record_session_rejection("committed-nonce", "late rejection".to_string());
+        assert!(
+            !gate
+                .inner
+                .session_rejections
+                .contains_key("committed-nonce"),
+            "record_session_rejection must not taint an already committed session"
+        );
+
+        // 2. Concurrent rejections respect FIFO order and hard MAX_SESSION_REJECTIONS cap.
+        let mut tasks = Vec::new();
+        for t in 0..4usize {
+            let g = gate.clone();
+            tasks.push(tokio::spawn(async move {
+                for i in 0..100usize {
+                    g.record_session_rejection(&format!("rej-{t}-{i}"), format!("r-{t}-{i}"));
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert!(gate.inner.session_rejections.len() <= MAX_SESSION_REJECTIONS);
+        let state = gate
+            .inner
+            .session_rejection_order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(state.next_seq, 401);
+        for pair in state.order.iter().zip(state.order.iter().skip(1)) {
+            assert!(
+                pair.0 .0 < pair.1 .0,
+                "rejection order queue must remain strictly monotonic in seq"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_sessions_using_does_not_delete_replacement_generation_rejection_or_waiter() {
+        // P1-4: If a session record is replaced by a newer generation while
+        // `prune_sessions_using` is awaiting SDK liveness, `remove_if` fails
+        // pointer-equality and MUST NOT delete the replacement generation's
+        // rejection or waiter slot.
+        let gate = CertificateGate::new();
+        let old_record = Arc::new(SessionCertificates::new_empty("02old", 1));
+        gate.inner
+            .sessions
+            .insert("reused-nonce".to_string(), old_record);
+
+        let gate_swap = gate.clone();
+        gate.prune_sessions_using(move |nonce| {
+            let gate_swap = gate_swap.clone();
+            async move {
+                if nonce.as_ref() == "reused-nonce" {
+                    // Simulate a replacement generation installing a new record,
+                    // a fresh rejection, and an active waiter while the sweep awaits.
+                    let new_record = Arc::new(SessionCertificates::new_empty("02new", 2));
+                    gate_swap
+                        .inner
+                        .sessions
+                        .insert("reused-nonce".to_string(), new_record);
+                    gate_swap.record_session_rejection("reused-nonce", "new-gen-reject".into());
+                    gate_swap.inner.session_waiters.insert(
+                        "reused-nonce".to_string(),
+                        Arc::new(SessionWaiterSlot::new()),
+                    );
+                }
+                None
+            }
+        })
+        .await;
+
+        // Replacement generation's record, rejection, and waiter MUST all survive!
+        let surviving = gate
+            .inner
+            .sessions
+            .get("reused-nonce")
+            .expect("replacement session must survive stale prune");
+        assert_eq!(surviving.seq, 2);
+        let surviving_rej = gate
+            .inner
+            .session_rejections
+            .get("reused-nonce")
+            .expect("replacement generation rejection must not be deleted by stale prune");
+        assert_eq!(surviving_rej.reason, "new-gen-reject");
+        let surviving_waiter = gate
+            .inner
+            .session_waiters
+            .get("reused-nonce")
+            .expect("replacement generation waiter must not be deleted by stale prune");
+        assert!(
+            !surviving_waiter.aborted.load(Ordering::Acquire),
+            "replacement generation waiter must not be aborted by stale prune"
+        );
     }
 }

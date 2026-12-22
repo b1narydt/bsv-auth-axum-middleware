@@ -44,9 +44,11 @@ pub const DEFAULT_MAX_CONCURRENT_BODY_READS: usize = 1_000;
 /// when no explicit [`SessionManager`] is supplied.
 ///
 /// Bounding each session to 4,096 remembered nonces (25x smaller than the
-/// SDK's 100,000-entry default) keeps worst-case active-session RAM tightly
-/// bounded across concurrent peers while avoiding frequent BRC-103
-/// re-handshake round-trips on high-RPS API clients.
+/// SDK's 100,000-entry default) avoids frequent BRC-103 re-handshake
+/// round-trips on high-RPS API clients while capping worst-case active-session
+/// replay memory across the SDK's 1,024-session table at roughly 420–500 MiB.
+/// Deployments with tighter RAM budgets can pass a custom [`SessionManager`]
+/// with a smaller seen-nonce cap via [`AuthMiddlewareConfigBuilder::session_manager`].
 pub const DEFAULT_STANDALONE_SEEN_NONCE_CAP: usize = 4_096;
 
 /// Default interval between background session/transport maintenance sweeps
@@ -148,6 +150,10 @@ impl<W: WalletInterface> std::fmt::Debug for AuthMiddlewareConfig<W> {
             .field("certificate_wait_timeout", &self.certificate_wait_timeout)
             .field("max_certificate_waiters", &self.max_certificate_waiters)
             .field("session_reap_interval", &self.session_reap_interval)
+            .field(
+                "insert_owned_authenticated_extension",
+                &self.insert_owned_authenticated_extension,
+            )
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -245,6 +251,17 @@ pub struct AuthMiddlewareConfig<W: WalletInterface> {
     /// certificate-gate sessions/observations and compact sparse transport
     /// maps. Defaults to [`DEFAULT_SESSION_REAP_INTERVAL`] (30 seconds).
     pub session_reap_interval: Duration,
+    /// Whether to eagerly insert an owned [`Authenticated`](crate::Authenticated)
+    /// extension alongside [`AuthenticatedRef`](crate::AuthenticatedRef).
+    ///
+    /// Defaults to `true` so downstream handlers using `axum::Extension<Authenticated>`
+    /// or `req.extensions().get::<Authenticated>()` continue to work unchanged.
+    /// Set to `false` on high-throughput certificate-gated routes that extract
+    /// [`AuthenticatedRef`](crate::AuthenticatedRef) to avoid eagerly cloning
+    /// `Vec<VerifiableCertificate>` per request; extracting
+    /// [`Authenticated`](crate::Authenticated) via `FromRequestParts` still
+    /// works seamlessly by converting lazily from `AuthenticatedRef`.
+    pub insert_owned_authenticated_extension: bool,
     /// Optional verbosity for a default `tracing` subscriber.
     ///
     /// When `None` (the default), this crate does not install any tracing
@@ -310,6 +327,7 @@ pub struct AuthMiddlewareConfigBuilder<W: WalletInterface> {
     certificate_wait_timeout: Duration,
     max_certificate_waiters: usize,
     session_reap_interval: Duration,
+    insert_owned_authenticated_extension: bool,
     log_level: Option<tracing::Level>,
 }
 
@@ -335,6 +353,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
             certificate_wait_timeout: Duration::ZERO,
             max_certificate_waiters: DEFAULT_MAX_CERTIFICATE_WAITERS,
             session_reap_interval: DEFAULT_SESSION_REAP_INTERVAL,
+            insert_owned_authenticated_extension: true,
             log_level: None,
         }
     }
@@ -489,6 +508,22 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
         self
     }
 
+    /// Control whether the middleware eagerly inserts an owned
+    /// [`Authenticated`](crate::Authenticated) extension alongside
+    /// [`AuthenticatedRef`](crate::AuthenticatedRef).
+    ///
+    /// Defaults to `true` for full compatibility with `axum::Extension<Authenticated>`
+    /// and raw `req.extensions().get::<Authenticated>()`. Setting `false`
+    /// eliminates per-request `Vec<VerifiableCertificate>` cloning on
+    /// certificate-gated hot paths using [`AuthenticatedRef`](crate::AuthenticatedRef),
+    /// while [`Authenticated`](crate::Authenticated) extraction via
+    /// `FromRequestParts` continues to work lazily from `AuthenticatedRef`.
+    #[must_use]
+    pub fn insert_owned_authenticated_extension(mut self, value: bool) -> Self {
+        self.insert_owned_authenticated_extension = value;
+        self
+    }
+
     /// Set the tracing verbosity for an optional default subscriber.
     ///
     /// Setting this field only records the desired level on the built config —
@@ -590,6 +625,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
             certificate_wait_timeout: self.certificate_wait_timeout,
             max_certificate_waiters: self.max_certificate_waiters,
             session_reap_interval: self.session_reap_interval,
+            insert_owned_authenticated_extension: self.insert_owned_authenticated_extension,
             log_level: self.log_level,
         };
 

@@ -111,12 +111,8 @@ impl<S: Send + Sync> FromRequestParts<S> for Authenticated {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        // Move the owned `Authenticated` out on the first extraction to avoid
-        // a second deep clone of `Vec<VerifiableCertificate>`; if extracted
-        // again on the same request, fall back to the zero-copy
-        // `AuthenticatedRef` retained in extensions.
-        if let Some(auth) = parts.extensions.remove::<Authenticated>() {
-            return Ok(auth);
+        if let Some(auth) = parts.extensions.get::<Authenticated>() {
+            return Ok(auth.clone());
         }
         if let Some(auth_ref) = parts.extensions.get::<AuthenticatedRef>() {
             return Ok(Authenticated::from(auth_ref));

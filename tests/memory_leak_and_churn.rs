@@ -377,18 +377,42 @@ async fn ml03_slow_read_response_holds_buffer_budget_until_body_dropped_or_drain
         "second response must fail with 503 while first slow-read response holds budget"
     );
 
-    // Draining `resp1` completely releases its BufferBudget reservation.
+    // Draining `resp1` yields a `Bytes` backed by `Bytes::from_owner` which
+    // STILL holds the `BufferBudget` reservation (protecting against slow
+    // readers queued in Hyper's write buffer) until `bytes1` itself is dropped.
     let bytes1 = to_bytes(resp1.into_body(), usize::MAX).await.unwrap();
     assert_eq!(bytes1.len(), payload_size);
 
-    // Request 3 must now succeed with 200 OK.
-    let req3 = sign_request(
+    let req2b = sign_request(
         &client_wallet,
         &server_key_hex,
         &client_id,
         &make_nonce(33),
         &server_nonce,
         &[12u8; 32],
+        "GET",
+        "/big",
+        b"",
+    )
+    .await;
+    let resp2b = app.clone().oneshot(req2b).await.unwrap();
+    assert_eq!(
+        resp2b.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "yielded Bytes backed by Bytes::from_owner must hold budget until dropped"
+    );
+
+    // Dropping `bytes1` releases its BufferBudget reservation.
+    drop(bytes1);
+
+    // Request 3 must now succeed with 200 OK.
+    let req3 = sign_request(
+        &client_wallet,
+        &server_key_hex,
+        &client_id,
+        &make_nonce(34),
+        &server_nonce,
+        &[13u8; 32],
         "GET",
         "/big",
         b"",
@@ -777,5 +801,434 @@ async fn ml06_transport_pending_capacity_compacts_after_5000_burst() {
         transport.pending_capacity() <= 256,
         "pending_capacity should compact to <= 256 after burst, got {}",
         transport.pending_capacity()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P0-1 & P2-1: Non-destructive Authenticated extractor + optional owned ext
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p0_1_and_p2_1_authenticated_non_destructive_and_extension_opt_out() {
+    use axum::extract::Extension;
+    use axum::middleware::{self, Next};
+    use axum::response::Response;
+
+    async fn audit_middleware(auth: Authenticated, req: Request, next: Next) -> Response {
+        assert!(!auth.identity_key.is_empty());
+        next.run(req).await
+    }
+
+    // 1. Default config (`insert_owned_authenticated_extension = true`):
+    //    - `from_fn(|auth: Authenticated, ...|)` followed by `Extension<Authenticated>`
+    //    - `(Authenticated, Extension<Authenticated>)` in the same handler
+    //    - `(Authenticated, AuthenticatedRef)` in the same handler
+    let server_key = PrivateKey::from_random().unwrap();
+    let server_wallet = MockWallet::new(server_key);
+    let config = AuthMiddlewareConfigBuilder::new()
+        .wallet(server_wallet)
+        .build()
+        .unwrap();
+    let layer = AuthLayer::from_config_standalone(config).await.unwrap();
+
+    let app = Router::new()
+        .route(
+            "/mw-then-ext",
+            get(|Extension(auth): Extension<Authenticated>| async move { auth.identity_key })
+                .route_layer(middleware::from_fn(audit_middleware)),
+        )
+        .route(
+            "/auth-and-ext",
+            get(
+                |auth: Authenticated, Extension(ext): Extension<Authenticated>| async move {
+                    assert_eq!(auth.identity_key, ext.identity_key);
+                    auth.identity_key
+                },
+            ),
+        )
+        .route(
+            "/auth-and-ref",
+            get(
+                |auth: Authenticated, auth_ref: AuthenticatedRef| async move {
+                    assert_eq!(auth.identity_key, auth_ref.identity_key.as_ref());
+                    auth.identity_key
+                },
+            ),
+        )
+        .layer(layer);
+
+    let client_key = PrivateKey::from_random().unwrap();
+    let client_id = client_key.to_public_key().to_der_hex();
+    let client_wallet = ProtoWallet::new(client_key);
+    let (server_key_hex, server_nonce) = handshake(&app, &client_id, &make_nonce(80)).await;
+    let expected = client_id.to_ascii_lowercase();
+
+    for (idx, path) in ["/mw-then-ext", "/auth-and-ext", "/auth-and-ref"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut req_id = [80u8; 32];
+        req_id[0] = u8::try_from(idx).unwrap();
+        let req = sign_request(
+            &client_wallet,
+            &server_key_hex,
+            &client_id,
+            &make_nonce(81 + u8::try_from(idx).unwrap()),
+            &server_nonce,
+            &req_id,
+            "GET",
+            path,
+            b"",
+        )
+        .await;
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path {path} must succeed");
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(std::str::from_utf8(&body).unwrap(), expected);
+    }
+
+    // 2. Direct `(Authenticated, Authenticated)` when ONLY `Authenticated` is
+    //    manually placed in extensions (no `AuthenticatedRef` fallback).
+    let only_owned_app = Router::new()
+        .route(
+            "/only-owned",
+            get(|a: Authenticated, b: Authenticated| async move {
+                assert_eq!(a.identity_key, b.identity_key);
+                a.identity_key
+            }),
+        )
+        .layer(axum::Extension(Authenticated {
+            identity_key: expected.clone(),
+            certificates: Vec::new(),
+        }));
+    let resp = only_owned_app
+        .oneshot(
+            Request::builder()
+                .uri("/only-owned")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(std::str::from_utf8(&body).unwrap(), expected);
+
+    // 3. Opt-out config (`insert_owned_authenticated_extension = false`):
+    //    `req.extensions().get::<Authenticated>()` is `None`,
+    //    `req.extensions().get::<AuthenticatedRef>()` is `Some`, and both
+    //    `Authenticated` and `AuthenticatedRef` extractors work repeatedly.
+    let server_key2 = PrivateKey::from_random().unwrap();
+    let server_wallet2 = MockWallet::new(server_key2);
+    let config2 = AuthMiddlewareConfigBuilder::new()
+        .wallet(server_wallet2)
+        .insert_owned_authenticated_extension(false)
+        .build()
+        .unwrap();
+    let layer2 = AuthLayer::from_config_standalone(config2).await.unwrap();
+    let app2 = Router::new()
+        .route(
+            "/opt-out",
+            get(
+                |a: Authenticated, b: Authenticated, r: AuthenticatedRef, req: Request| async move {
+                    assert!(req.extensions().get::<Authenticated>().is_none());
+                    assert!(req.extensions().get::<AuthenticatedRef>().is_some());
+                    assert_eq!(a.identity_key, b.identity_key);
+                    assert_eq!(a.identity_key, r.identity_key.as_ref());
+                    a.identity_key
+                },
+            ),
+        )
+        .layer(layer2);
+
+    let (server_key_hex2, server_nonce2) = handshake(&app2, &client_id, &make_nonce(85)).await;
+    let req2 = sign_request(
+        &client_wallet,
+        &server_key_hex2,
+        &client_id,
+        &make_nonce(86),
+        &server_nonce2,
+        &[85u8; 32],
+        "GET",
+        "/opt-out",
+        b"",
+    )
+    .await;
+    let resp2 = app2.oneshot(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(std::str::from_utf8(&body2).unwrap(), expected);
+}
+
+// ---------------------------------------------------------------------------
+// P1-5: certificateRequest verifies session identity before touching pending
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_5_certificate_request_mismatched_identity_rejected_before_touching_pending() {
+    let server_key = PrivateKey::from_random().unwrap();
+    let server_wallet = MockWallet::new(server_key);
+    let transport = Arc::new(AxumTransport::new());
+    let peer = Arc::new(Peer::new(server_wallet.clone(), transport.clone()));
+
+    let config = AuthMiddlewareConfigBuilder::new()
+        .wallet(server_wallet)
+        .build()
+        .unwrap();
+    let layer = AuthLayer::from_config(config, peer, transport.clone())
+        .await
+        .unwrap();
+    let app = Router::new()
+        .route("/ping", get(|| async { "pong" }))
+        .layer(layer);
+
+    // Victim establishes a real authenticated session.
+    let victim_key = PrivateKey::from_random().unwrap();
+    let victim_id = victim_key.to_public_key().to_der_hex();
+    let (_server_key_hex, victim_server_nonce) = handshake(&app, &victim_id, &make_nonce(90)).await;
+    assert_eq!(transport.pending_len(), 0);
+
+    // Attacker knows victim's `yourNonce` and sends a `certificateRequest` with
+    // attacker's `identityKey` and a syntactically valid DER signature.
+    let attacker_key = PrivateKey::from_random().unwrap();
+    let attacker_id = attacker_key.to_public_key().to_der_hex();
+    let attacker_wallet = ProtoWallet::new(attacker_key);
+    let sig = attacker_wallet
+        .create_signature(
+            CreateSignatureArgs {
+                protocol_id: Protocol {
+                    security_level: 2,
+                    protocol: "auth message signature".to_string(),
+                },
+                key_id: "dummy".to_string(),
+                counterparty: Counterparty {
+                    counterparty_type: CounterpartyType::Anyone,
+                    public_key: None,
+                },
+                data: Some(b"attacker".to_vec()),
+                hash_to_directly_sign: None,
+                privileged: false,
+                privileged_reason: None,
+                seek_permission: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let forged_cert_req = serde_json::json!({
+        "version": "0.1",
+        "messageType": "certificateRequest",
+        "identityKey": attacker_id,
+        "nonce": make_nonce(91),
+        "yourNonce": victim_server_nonce,
+        "requestedCertificates": { "certifiers": [], "types": {} },
+        "signature": sig.signature,
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/.well-known/auth")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&forged_cert_req).unwrap()))
+        .unwrap();
+
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "certificateRequest with mismatched session identity must fail with 401"
+    );
+    assert_eq!(
+        transport.pending_len(),
+        0,
+        "mismatched certificateRequest must never allocate a pending transport slot"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P1-7: Structural certificate policy runs BEFORE application authorizer
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_7_certificate_policy_validates_before_invoking_application_authorizer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let server_key = PrivateKey::from_random().unwrap();
+    let server_wallet = MockWallet::new(server_key);
+    let trusted_certifier_wallet = ProtoWallet::new(PrivateKey::from_random().unwrap());
+    let trusted_certifier_id = identity_hex(&trusted_certifier_wallet).await;
+    let untrusted_certifier_wallet = ProtoWallet::new(PrivateKey::from_random().unwrap());
+
+    let authorizer_calls = Arc::new(AtomicUsize::new(0));
+    let authorizer_calls_clone = Arc::clone(&authorizer_calls);
+
+    let cert_type = [9u8; 32];
+    let mut requested = RequestedCertificateSet::default();
+    requested
+        .types
+        .insert(BASE64.encode(cert_type), vec!["firstName".to_string()]);
+
+    let config = AuthMiddlewareConfigBuilder::new()
+        .wallet(server_wallet)
+        .trusted_certifiers(vec![trusted_certifier_id])
+        .certificates_to_request(requested)
+        .certificate_authorizer(Box::new(move |_id, _certs| {
+            let calls = Arc::clone(&authorizer_calls_clone);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                CertificateAuthorizationDecision::Accept
+            })
+        }))
+        .build()
+        .unwrap();
+    let layer = AuthLayer::from_config_standalone(config).await.unwrap();
+    let app = Router::new()
+        .route("/gated", get(|| async { "ok" }))
+        .layer(layer);
+
+    let client_key = PrivateKey::from_random().unwrap();
+    let client_pub = client_key.to_public_key();
+    let client_id = client_pub.to_der_hex();
+    let client_wallet = ProtoWallet::new(client_key);
+
+    // Issue certificate from UNTRUSTED certifier.
+    let mut fields = IndexMap::new();
+    fields.insert("firstName".to_string(), "Mallory".to_string());
+    let untrusted_master = MasterCertificate::issue_certificate_for_subject(
+        &CertificateType(cert_type),
+        &client_pub,
+        fields,
+        &untrusted_certifier_wallet,
+        bsv::auth::certificates::master::default_get_revocation_outpoint,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (server_key_hex, server_nonce) = handshake(&app, &client_id, &make_nonce(95)).await;
+    let cert_nonce = make_nonce(96);
+    let server_pk = PublicKey::from_string(&server_key_hex).unwrap();
+    let keyring = untrusted_master
+        .create_keyring_for_verifier(
+            &server_pk,
+            &["firstName".to_string()],
+            &untrusted_master.certificate.certifier,
+            &client_wallet,
+        )
+        .await
+        .unwrap();
+    let verifiable = VerifiableCertificate::new(untrusted_master.certificate.clone(), keyring);
+    let certs = vec![verifiable];
+    let certs_json = serde_json::to_vec(&certs).unwrap();
+    let sig = client_wallet
+        .create_signature(
+            CreateSignatureArgs {
+                protocol_id: Protocol {
+                    security_level: 2,
+                    protocol: "auth message signature".to_string(),
+                },
+                key_id: format!("{cert_nonce} {server_nonce}"),
+                counterparty: Counterparty {
+                    counterparty_type: CounterpartyType::Other,
+                    public_key: Some(server_pk),
+                },
+                data: Some(certs_json),
+                hash_to_directly_sign: None,
+                privileged: false,
+                privileged_reason: None,
+                seek_permission: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let cert_msg = serde_json::json!({
+        "version": "0.1",
+        "messageType": "certificateResponse",
+        "identityKey": client_id,
+        "nonce": cert_nonce,
+        "yourNonce": server_nonce,
+        "certificates": certs,
+        "signature": sig.signature,
+    });
+    let cert_req = Request::builder()
+        .method("POST")
+        .uri("/.well-known/auth")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&cert_msg).unwrap()))
+        .unwrap();
+    let cert_resp = app.clone().oneshot(cert_req).await.unwrap();
+    assert_eq!(cert_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        authorizer_calls.load(Ordering::SeqCst),
+        0,
+        "application certificate_authorizer must NOT be invoked for untrusted/invalid certificates"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P1-8: Authenticated HEAD response preserves large Content-Length
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p1_8_head_response_preserves_large_content_length_and_signs_cleanly() {
+    use axum::http::header;
+    use axum::response::Response;
+    use axum::routing::head;
+
+    let server_key = PrivateKey::from_random().unwrap();
+    let server_wallet = MockWallet::new(server_key);
+    let config = AuthMiddlewareConfigBuilder::new()
+        .wallet(server_wallet)
+        .max_request_bytes(64 * 1024)
+        .max_handshake_bytes(64 * 1024)
+        .max_response_bytes(64 * 1024)
+        .max_total_buffered_bytes(128 * 1024)
+        .build()
+        .unwrap();
+    let layer = AuthLayer::from_config_standalone(config).await.unwrap();
+    let app = Router::new()
+        .route(
+            "/asset",
+            head(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, "10485760")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .layer(layer);
+
+    let client_key = PrivateKey::from_random().unwrap();
+    let client_id = client_key.to_public_key().to_der_hex();
+    let client_wallet = ProtoWallet::new(client_key);
+    let (server_key_hex, server_nonce) = handshake(&app, &client_id, &make_nonce(98)).await;
+
+    let req = sign_request(
+        &client_wallet,
+        &server_key_hex,
+        &client_id,
+        &make_nonce(99),
+        &server_nonce,
+        &[99u8; 32],
+        "HEAD",
+        "/asset",
+        b"",
+    )
+    .await;
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("10485760"),
+        "HEAD response must preserve valid Content-Length even when > max_response_bytes"
+    );
+    assert!(
+        resp.headers().get("x-bsv-auth-signature").is_some(),
+        "HEAD response must carry BRC-104 signature"
     );
 }
