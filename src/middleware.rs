@@ -68,15 +68,6 @@ const MAX_METHOD_LEN: usize = 32;
 /// Maximum allowed request target (`path` + `?query`) length on authenticated requests.
 const MAX_URI_LEN: usize = 8_192;
 
-/// Maximum slice size yielded per `BudgetedBody::poll_frame` call so Hyper
-/// cannot drain a multi-MiB response buffer in a single poll and drop the
-/// `BufferBudget` reservation before TCP socket writes finish.
-const BUDGETED_BODY_CHUNK_BYTES: usize = 64 * 1024;
-
-/// Single-frame bodies at or below this threshold are copied into a tightly
-/// sized `Bytes` so they do not pin a much larger Hyper network read buffer.
-const SMALL_SINGLE_FRAME_DETACH_BYTES: usize = 4_096;
-
 /// Opt-out response extension marker for handlers that manage their own
 /// response transport (such as SSE, chunked streaming, or large downloads)
 /// instead of buffered BRC-104 complete-body response signing.
@@ -203,8 +194,8 @@ impl Drop for BudgetReservation {
 }
 
 /// HTTP body wrapper that keeps a [`BudgetReservation`] alive until the body is
-/// fully streamed out or dropped, yielding zero-copy chunks of at most
-/// [`BUDGETED_BODY_CHUNK_BYTES`] with an exact `SizeHint`.
+/// fully streamed out or dropped, yielding the entire contiguous `Bytes` buffer
+/// in a single zero-copy frame with an exact `SizeHint`.
 struct BudgetedBody {
     bytes: Bytes,
     _reservation: BudgetReservation,
@@ -221,9 +212,8 @@ impl http_body::Body for BudgetedBody {
         if self.bytes.is_empty() {
             return Poll::Ready(None);
         }
-        let chunk_len = self.bytes.len().min(BUDGETED_BODY_CHUNK_BYTES);
-        let chunk = self.bytes.split_to(chunk_len);
-        Poll::Ready(Some(Ok(http_body::Frame::data(chunk))))
+        let bytes = std::mem::take(&mut self.bytes);
+        Poll::Ready(Some(Ok(http_body::Frame::data(bytes))))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -439,13 +429,7 @@ async fn read_bounded_body(
             }
             Ok(buf.freeze())
         } else if let Some(frame) = single_frame {
-            if frame.len() <= SMALL_SINGLE_FRAME_DETACH_BYTES {
-                // Detach small single-frame bodies from potentially large Hyper
-                // read buffers (e.g., 400 KiB HTTP/2 frames).
-                Ok(Bytes::copy_from_slice(&frame))
-            } else {
-                Ok(frame)
-            }
+            Ok(frame)
         } else {
             Ok(Bytes::new())
         }
@@ -770,7 +754,7 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
     /// `config.wallet` and optional `config.session_manager`.
     ///
     /// When `config.session_manager` is `None`, constructs a `SessionManager`
-    /// with [`DEFAULT_STANDALONE_SEEN_NONCE_CAP`] (`1_024`) to keep per-session
+    /// with [`DEFAULT_STANDALONE_SEEN_NONCE_CAP`] (`4_096`) to keep per-session
     /// replay memory bounded on multi-session servers.
     ///
     /// # Errors
@@ -2655,31 +2639,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn budgeted_body_chunks_reports_exact_size_hint_and_releases_on_drop() {
+    async fn budgeted_body_yields_single_zero_copy_frame_and_releases_on_drop() {
         use http_body::Body as _;
 
         let budget = BufferBudget::new(1024 * 1024, 16);
-        let payload_len = BUDGETED_BODY_CHUNK_BYTES * 3 + 123;
+        let payload_len = 192 * 1024 + 123;
         let payload = Bytes::from(vec![0x42u8; payload_len]);
+        let payload_ptr = payload.as_ptr();
         let mut reservation = budget.empty_reservation();
         reservation.try_add(payload_len).unwrap();
         assert_eq!(budget.current.load(Ordering::Acquire), payload_len);
 
-        let mut body = budgeted_body(payload.clone(), reservation);
+        let mut body = budgeted_body(payload, reservation);
         assert_eq!(body.size_hint().exact(), Some(payload_len as u64));
 
-        // Pulling only the first frame leaves the reservation alive while the
-        // remaining body has not been drained or dropped.
-        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
-        assert_eq!(first.len(), BUDGETED_BODY_CHUNK_BYTES);
+        // Pulling the single zero-copy frame yields the entire contiguous
+        // buffer while keeping the reservation alive until the body is dropped.
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(frame.len(), payload_len);
+        assert_eq!(frame.as_ptr(), payload_ptr);
         assert_eq!(budget.current.load(Ordering::Acquire), payload_len);
-        assert_eq!(
-            body.size_hint().exact(),
-            Some((payload_len - BUDGETED_BODY_CHUNK_BYTES) as u64)
-        );
+        assert_eq!(body.size_hint().exact(), Some(0));
+        assert!(body.frame().await.is_none());
+        assert_eq!(budget.current.load(Ordering::Acquire), payload_len);
 
-        // Dropping the body early immediately releases the full reservation.
+        // Dropping the body releases the full reservation.
         drop(body);
+        assert_eq!(budget.current.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_single_small_frame_is_zero_copy() {
+        let budget = BufferBudget::new(1024 * 1024, 16);
+        let payload = Bytes::from(vec![0x7au8; 512]);
+        let expected_ptr = payload.as_ptr();
+
+        let (collected, reservation) = read_bounded_body(
+            &HeaderMap::new(),
+            Body::from(payload),
+            64 * 1024,
+            Duration::from_secs(5),
+            &budget,
+            false,
+        )
+        .await
+        .expect("single-frame body read should succeed");
+
+        assert_eq!(collected.len(), 512);
+        assert_eq!(
+            collected.as_ptr(),
+            expected_ptr,
+            "single-frame small body should not allocate or copy"
+        );
+        assert_eq!(budget.current.load(Ordering::Acquire), 512);
+        drop(reservation);
         assert_eq!(budget.current.load(Ordering::Acquire), 0);
     }
 

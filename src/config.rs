@@ -43,15 +43,15 @@ pub const DEFAULT_MAX_CONCURRENT_BODY_READS: usize = 1_000;
 /// [`AuthLayer::from_config_standalone`](crate::middleware::AuthLayer::from_config_standalone)
 /// when no explicit [`SessionManager`] is supplied.
 ///
-/// Bounding each session to 1,024 remembered nonces instead of the SDK's
-/// 10,000-entry default lowers worst-case active-session RAM across 1,024
-/// concurrent peers by ~10x while remaining ample for concurrent in-flight
-/// HTTP requests.
-pub const DEFAULT_STANDALONE_SEEN_NONCE_CAP: usize = 1_024;
+/// Bounding each session to 4,096 remembered nonces (25x smaller than the
+/// SDK's 100,000-entry default) keeps worst-case active-session RAM tightly
+/// bounded across concurrent peers while avoiding frequent BRC-103
+/// re-handshake round-trips on high-RPS API clients.
+pub const DEFAULT_STANDALONE_SEEN_NONCE_CAP: usize = 4_096;
 
 /// Default interval between background session/transport maintenance sweeps
-/// (1 second). Idle sweeps short-circuit when internal maps are empty.
-pub const DEFAULT_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(1);
+/// (30 seconds). Idle sweeps short-circuit when internal maps are empty.
+pub const DEFAULT_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Blocking admission decision returned by a [`CertificateAuthorizer`].
 ///
@@ -243,7 +243,7 @@ pub struct AuthMiddlewareConfig<W: WalletInterface> {
     pub max_certificate_waiters: usize,
     /// Interval between background maintenance sweeps that prune expired
     /// certificate-gate sessions/observations and compact sparse transport
-    /// maps. Defaults to [`DEFAULT_SESSION_REAP_INTERVAL`] (1 second).
+    /// maps. Defaults to [`DEFAULT_SESSION_REAP_INTERVAL`] (30 seconds).
     pub session_reap_interval: Duration,
     /// Optional verbosity for a default `tracing` subscriber.
     ///
@@ -1093,5 +1093,17 @@ mod tests {
                 .build(),
             Err(AuthMiddlewareError::Config(_))
         ));
+    }
+
+    #[test]
+    fn test_default_maintenance_and_seen_nonce_constants() {
+        assert_eq!(DEFAULT_SESSION_REAP_INTERVAL, Duration::from_secs(30));
+        assert_eq!(DEFAULT_STANDALONE_SEEN_NONCE_CAP, 4_096);
+
+        let config = AuthMiddlewareConfigBuilder::new()
+            .wallet(MockWallet)
+            .build()
+            .unwrap();
+        assert_eq!(config.session_reap_interval, Duration::from_secs(30));
     }
 }

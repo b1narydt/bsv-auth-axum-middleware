@@ -949,6 +949,7 @@ async fn sdk_eviction_removes_the_corresponding_certificate_batch() {
             Box::pin(async { bsv_auth_axum_middleware::CertificateAuthorizationDecision::Accept })
         }))
         .certificates_to_request(requested)
+        .session_reap_interval(std::time::Duration::from_millis(100))
         .build()
         .unwrap();
     let layer = AuthLayer::from_config(config, peer.clone(), transport)
