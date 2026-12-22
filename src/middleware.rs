@@ -15,8 +15,9 @@
 //!    `"unknown"`.
 
 use std::borrow::Cow;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use axum::http::{header, HeaderMap, Method, Request, Response, StatusCode};
 use axum::response::IntoResponse;
 use bsv::auth::certificates::VerifiableCertificate;
 use bsv::auth::peer::{OnCertificatesReceived as PeerOnCertificatesReceived, Peer};
+use bsv::auth::session_manager::{SessionManager, DEFAULT_SESSION_IDLE_TTL_MS};
 use bsv::auth::types::{AuthMessage, MessageType};
 use bsv::auth::{
     CertificateAdmissionConfiguration, CertificateRefusalKind, GeneralMessageVerification,
@@ -39,16 +41,17 @@ use tower::{Layer, Service};
 use tracing::{debug, error, warn};
 
 use crate::certificate::{
-    CertificateGate, CertificateValidationPolicy, SessionPrunerGuard, SessionWaitOutcome,
-    DEFAULT_MAX_CERTIFICATE_WAITERS,
+    CertificateGate, CertificateGateWeak, CertificateValidationPolicy, SessionPrunerGuard,
+    SessionWaitOutcome, DEFAULT_MAX_CERTIFICATE_WAITERS,
 };
 use crate::config::{
     AuthMiddlewareConfig, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_MAX_CONCURRENT_BODY_READS,
     DEFAULT_MAX_HANDSHAKE_BYTES, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_RESPONSE_BYTES,
-    DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
+    DEFAULT_MAX_TOTAL_BUFFERED_BYTES, DEFAULT_SESSION_REAP_INTERVAL,
+    DEFAULT_STANDALONE_SEEN_NONCE_CAP,
 };
 use crate::error::AuthMiddlewareError;
-use crate::extractor::{Authenticated, AuthenticatedSession};
+use crate::extractor::{Authenticated, AuthenticatedRef, AuthenticatedSession};
 use crate::helpers::{
     build_general_auth_message_borrowed, extract_validated_auth_headers_strict,
     is_valid_compressed_pubkey_hex, is_valid_compressed_pubkey_hex_syntax, is_valid_nonce_base64,
@@ -64,6 +67,15 @@ const MAX_METHOD_LEN: usize = 32;
 
 /// Maximum allowed request target (`path` + `?query`) length on authenticated requests.
 const MAX_URI_LEN: usize = 8_192;
+
+/// Maximum slice size yielded per `BudgetedBody::poll_frame` call so Hyper
+/// cannot drain a multi-MiB response buffer in a single poll and drop the
+/// `BufferBudget` reservation before TCP socket writes finish.
+const BUDGETED_BODY_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Single-frame bodies at or below this threshold are copied into a tightly
+/// sized `Bytes` so they do not pin a much larger Hyper network read buffer.
+const SMALL_SINGLE_FRAME_DETACH_BYTES: usize = 4_096;
 
 /// Opt-out response extension marker for handlers that manage their own
 /// response transport (such as SSE, chunked streaming, or large downloads)
@@ -187,6 +199,51 @@ impl Drop for BudgetReservation {
                 .current
                 .fetch_sub(self.reserved, Ordering::AcqRel);
         }
+    }
+}
+
+/// HTTP body wrapper that keeps a [`BudgetReservation`] alive until the body is
+/// fully streamed out or dropped, yielding zero-copy chunks of at most
+/// [`BUDGETED_BODY_CHUNK_BYTES`] with an exact `SizeHint`.
+struct BudgetedBody {
+    bytes: Bytes,
+    _reservation: BudgetReservation,
+}
+
+impl http_body::Body for BudgetedBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if self.bytes.is_empty() {
+            return Poll::Ready(None);
+        }
+        let chunk_len = self.bytes.len().min(BUDGETED_BODY_CHUNK_BYTES);
+        let chunk = self.bytes.split_to(chunk_len);
+        Poll::Ready(Some(Ok(http_body::Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.bytes.len() as u64)
+    }
+}
+
+fn budgeted_body(bytes: Bytes, reservation: BudgetReservation) -> Body {
+    if bytes.is_empty() {
+        drop(reservation);
+        Body::empty()
+    } else {
+        Body::new(BudgetedBody {
+            bytes,
+            _reservation: reservation,
+        })
     }
 }
 
@@ -326,7 +383,7 @@ async fn read_bounded_body(
     let read_result: Result<Bytes, AuthMiddlewareError> = tokio::time::timeout(timeout, async {
         let mut total_len: usize = 0;
         let mut single_frame: Option<Bytes> = None;
-        let mut multi_buf: Option<BytesMut> = None;
+        let mut chunks: Vec<Bytes> = Vec::new();
 
         while let Some(frame_res) = body.frame().await {
             let frame = match frame_res {
@@ -363,25 +420,35 @@ async fn read_bounded_body(
             reservation.try_add(data.len())?;
             total_len = new_total;
 
-            if let Some(ref mut buf) = multi_buf {
-                buf.extend_from_slice(&data);
+            if !chunks.is_empty() {
+                chunks.push(data);
             } else if let Some(first) = single_frame.take() {
-                // Only allocate for bytes actually received so untrusted
-                // Content-Length values can never trigger upfront allocation.
-                let mut buf = BytesMut::with_capacity(new_total);
-                buf.extend_from_slice(&first);
-                buf.extend_from_slice(&data);
-                multi_buf = Some(buf);
+                // Collect multi-frame chunks without geometric BytesMut doubling;
+                // flatten once below with exact `total_len` capacity.
+                chunks.push(first);
+                chunks.push(data);
             } else {
-                // Zero-copy fast path for single-frame bodies.
                 single_frame = Some(data);
             }
         }
 
-        Ok(match multi_buf {
-            Some(buf) => buf.freeze(),
-            None => single_frame.unwrap_or_default(),
-        })
+        if !chunks.is_empty() {
+            let mut buf = BytesMut::with_capacity(total_len);
+            for chunk in chunks {
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(buf.freeze())
+        } else if let Some(frame) = single_frame {
+            if frame.len() <= SMALL_SINGLE_FRAME_DETACH_BYTES {
+                // Detach small single-frame bodies from potentially large Hyper
+                // read buffers (e.g., 400 KiB HTTP/2 frames).
+                Ok(Bytes::copy_from_slice(&frame))
+            } else {
+                Ok(frame)
+            }
+        } else {
+            Ok(Bytes::new())
+        }
     })
     .await
     .unwrap_or_else(|_| {
@@ -494,6 +561,22 @@ fn build_non_general_signed_response(msg: &AuthMessage) -> Response<Body> {
 // AuthLayer (tower Layer)
 // ---------------------------------------------------------------------------
 
+/// Drop-cancelled guard that aborts the post-admission `certificate_listener_task`
+/// and unregisters its callback from `Peer` when `AuthLayer` is dropped.
+struct CertificateListenerGuard {
+    unregister: Option<Box<dyn FnOnce() + Send + Sync>>,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+impl Drop for CertificateListenerGuard {
+    fn drop(&mut self) {
+        self.abort_handle.abort();
+        if let Some(unregister) = self.unregister.take() {
+            unregister();
+        }
+    }
+}
+
 struct AuthLayerState<W: WalletInterface> {
     peer: Arc<Peer<W>>,
     transport: Arc<AxumTransport>,
@@ -501,9 +584,61 @@ struct AuthLayerState<W: WalletInterface> {
     certificate_gate: Option<CertificateGate>,
     certificate_admission: CertificateAdmissionConfiguration,
     limits: MiddlewareLimits,
-    /// Keeps the background session pruner alive while any layer or service clone exists.
+    /// Keeps the background maintenance/session-pruner task alive while any
+    /// layer or service clone exists; aborted on drop.
     #[allow(dead_code)]
     session_pruner: Option<SessionPrunerGuard>,
+    /// Keeps the optional post-admission certificate listener registered and
+    /// running while any layer or service clone exists; aborted & unregistered
+    /// on drop.
+    #[allow(dead_code)]
+    certificate_listener: Option<CertificateListenerGuard>,
+}
+
+/// Spawn the unified drop-cancelled background maintenance task for both gated
+/// and ungated [`AuthLayer`] instances.
+///
+/// Holds ONLY weak references (`Weak<Peer<W>>`, `Weak<AxumTransport>`,
+/// `Option<CertificateGateWeak>`) so it can never keep the layer, peer,
+/// transport, or certificate gate alive after `AuthLayer` is dropped.
+fn start_background_maintenance<W: WalletInterface + Clone + 'static>(
+    peer: Weak<Peer<W>>,
+    transport: Weak<AxumTransport>,
+    gate: Option<CertificateGateWeak>,
+    interval: Duration,
+) -> Option<SessionPrunerGuard> {
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    let task = handle.spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate first tick so construction performs zero extra work.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let Some(peer) = peer.upgrade() else {
+                break;
+            };
+            // Note: pinned `bsv-sdk` rev `ba61a7f` does not expose a public
+            // `Peer::reap_idle_sessions()` method yet. Once upstream adds one,
+            // invoke it here so idle SDK sessions are physically reaped even
+            // during periods with zero incoming handshake traffic.
+            let Some(transport) = transport.upgrade() else {
+                break;
+            };
+            transport.maintain_pending();
+
+            if let Some(ref gate_weak) = gate {
+                let Some(gate) = gate_weak.upgrade() else {
+                    break;
+                };
+                // The SDK accessor honors both its cap eviction and idle TTL,
+                // even when the SDK has not physically reaped expired entries.
+                gate.prune_sessions(&peer).await;
+                gate.prune_expired_observations();
+            }
+        }
+    });
+    Some(SessionPrunerGuard(task.abort_handle()))
 }
 
 /// Tower Layer that wraps services with BRC-103/104 authentication.
@@ -564,6 +699,12 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
                     "Peer certificate admission changed during construction: {error}"
                 ))
             })?;
+        let session_pruner = start_background_maintenance(
+            Arc::downgrade(&peer),
+            Arc::downgrade(&transport),
+            None,
+            DEFAULT_SESSION_REAP_INTERVAL,
+        );
         let layer = Self {
             state: Arc::new(AuthLayerState {
                 peer,
@@ -572,7 +713,8 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
                 certificate_gate: None,
                 certificate_admission,
                 limits: MiddlewareLimits::default(),
-                session_pruner: None,
+                session_pruner,
+                certificate_listener: None,
             }),
         };
         layer.validate_certificate_configuration()?;
@@ -627,6 +769,10 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
     /// constructing an internal [`AxumTransport`] and `Peer` wired with
     /// `config.wallet` and optional `config.session_manager`.
     ///
+    /// When `config.session_manager` is `None`, constructs a `SessionManager`
+    /// with [`DEFAULT_STANDALONE_SEEN_NONCE_CAP`] (`1_024`) to keep per-session
+    /// replay memory bounded on multi-session servers.
+    ///
     /// # Errors
     /// Returns [`AuthMiddlewareError::Config`] when configuration constraints
     /// fail (for example combining `allow_unauthenticated(true)` with
@@ -637,14 +783,17 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
     ) -> Result<Self, AuthMiddlewareError> {
         let transport = Arc::new(AxumTransport::new());
         let wallet = config.wallet.clone();
-        let peer = match config.session_manager.take() {
-            Some(session_manager) => Arc::new(Peer::with_session_manager(
-                wallet,
-                transport.clone(),
-                session_manager,
-            )),
-            None => Arc::new(Peer::new(wallet, transport.clone())),
-        };
+        let session_manager = config.session_manager.take().unwrap_or_else(|| {
+            SessionManager::with_config(
+                DEFAULT_SESSION_IDLE_TTL_MS,
+                DEFAULT_STANDALONE_SEEN_NONCE_CAP,
+            )
+        });
+        let peer = Arc::new(Peer::with_session_manager(
+            wallet,
+            transport.clone(),
+            session_manager,
+        ));
         Self::from_config(config, peer, transport).await
     }
 
@@ -662,10 +811,10 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
     /// 2. Requires and installs a blocking certificate authorizer on the Peer.
     /// 3. Atomically seals that exact request and authorizer generation so no
     ///    shared owner can replace either between consistency check and dispatch.
-    /// 4. Registers a bounded post-admission certificate observer and spawns a
-    ///    background `certificate_listener_task` that validates each
-    ///    incoming certificate (subject-bind + certifier-PIN + type-PIN +
-    ///    certifier-signature) for legacy identity observations and callbacks.
+    /// 4. When `config.on_certificates_received` is configured, registers a
+    ///    bounded post-admission certificate observer and spawns a
+    ///    drop-cancelled `certificate_listener_task` that validates each
+    ///    incoming certificate for legacy identity observations and callbacks.
     ///    HTTP authority is recorded separately by synchronous session-bound
     ///    dispatch in the well-known handler; callback order is never authority.
     ///
@@ -697,7 +846,7 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
         }
 
         let limits = MiddlewareLimits::from_config(&config);
-        let (certificate_gate, certificate_admission, session_pruner) =
+        let (certificate_gate, certificate_admission, certificate_listener) =
             if config.trusted_certifiers.is_empty() {
                 let candidate = peer.certificate_admission_configuration();
                 Self::validate_certificate_shape(false, candidate)?;
@@ -713,6 +862,13 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
                 setup_certificate_gate(&config, &peer)?
             };
 
+        let session_pruner = start_background_maintenance(
+            Arc::downgrade(&peer),
+            Arc::downgrade(&transport),
+            certificate_gate.as_ref().map(CertificateGate::downgrade),
+            config.session_reap_interval,
+        );
+
         let layer = Self {
             state: Arc::new(AuthLayerState {
                 peer,
@@ -722,6 +878,7 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
                 certificate_admission,
                 limits,
                 session_pruner,
+                certificate_listener,
             }),
         };
         layer.validate_certificate_configuration()?;
@@ -736,7 +893,7 @@ fn setup_certificate_gate<W: WalletInterface + Clone + 'static>(
     (
         Option<CertificateGate>,
         CertificateAdmissionConfiguration,
-        Option<SessionPrunerGuard>,
+        Option<CertificateListenerGuard>,
     ),
     AuthMiddlewareError,
 > {
@@ -754,14 +911,19 @@ fn setup_certificate_gate<W: WalletInterface + Clone + 'static>(
     });
 
     let gate = CertificateGate::new().with_policy(policy.clone());
-    let gate_for_authorizer = gate.clone();
+    let gate_for_authorizer = gate.downgrade();
     let peer_for_authorizer = Arc::downgrade(peer);
 
     let sdk_authorizer: Arc<bsv::auth::CertificateAuthorizer> = Arc::new(move |context| {
         let authorizer = authorizer.clone();
-        let gate = gate_for_authorizer.clone();
+        let gate_weak = gate_for_authorizer.upgrade();
         let peer = peer_for_authorizer.clone();
         Box::pin(async move {
+            let Some(gate) = gate_weak else {
+                return bsv::auth::CertificateAuthorizationDecision::Reject(
+                    "certificate admission gate is no longer available".to_string(),
+                );
+            };
             match authorizer(
                 context.peer_identity_key.clone(),
                 context.certificates.clone(),
@@ -803,28 +965,50 @@ fn setup_certificate_gate<W: WalletInterface + Clone + 'static>(
                 "failed to configure immutable certificate admission: {error}"
             ))
         })?;
-    let pruner_guard = gate.start_session_pruner(Arc::downgrade(peer));
-    let gate_clone = gate.clone();
-    let callback = config.on_certificates_received.clone();
-    let (cert_tx, cert_rx) =
-        tokio::sync::mpsc::channel(crate::certificate::CERTIFICATE_OBSERVER_EVENT_CAPACITY);
-    let certificate_forwarder: Arc<PeerOnCertificatesReceived> =
-        Arc::new(move |sender_key, certificates| {
-            let cert_tx = cert_tx.clone();
-            Box::pin(async move {
-                crate::certificate::try_enqueue_certificate_observation(
-                    &cert_tx,
-                    (sender_key, certificates),
-                );
-                Ok(())
-            })
+
+    // Only register the post-admission certificate listener and spawn its task
+    // when the application actually configured `on_certificates_received`.
+    // HTTP authorization uses the synchronous session-bound gate exclusively, so
+    // omitting the observer when unused avoids a permanent background task and
+    // duplicate certificate verification on every handshake.
+    let certificate_listener = if let Some(callback) = config.on_certificates_received.clone() {
+        let gate_clone = gate.clone();
+        let (cert_tx, cert_rx) =
+            tokio::sync::mpsc::channel(crate::certificate::CERTIFICATE_OBSERVER_EVENT_CAPACITY);
+        let certificate_forwarder: Arc<PeerOnCertificatesReceived> =
+            Arc::new(move |sender_key, certificates| {
+                let cert_tx = cert_tx.clone();
+                Box::pin(async move {
+                    crate::certificate::try_enqueue_certificate_observation(
+                        &cert_tx,
+                        (sender_key, certificates),
+                    );
+                    Ok(())
+                })
+            });
+        let callback_id = peer.listen_for_certificates_received(certificate_forwarder);
+        let handle = tokio::spawn(crate::certificate::certificate_listener_task(
+            cert_rx,
+            gate_clone,
+            policy,
+            Some(callback),
+        ));
+        let peer_weak = Arc::downgrade(peer);
+        let unregister: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+            if let Some(peer) = peer_weak.upgrade() {
+                peer.stop_listening_for_certificates_received(callback_id);
+            }
         });
-    peer.listen_for_certificates_received(certificate_forwarder);
-    tokio::spawn(crate::certificate::certificate_listener_task(
-        cert_rx, gate_clone, policy, callback,
-    ));
-    debug!("post-admission certificate observer spawned");
-    Ok((Some(gate), certificate_admission, Some(pruner_guard)))
+        debug!("post-admission certificate observer spawned");
+        Some(CertificateListenerGuard {
+            unregister: Some(unregister),
+            abort_handle: handle.abort_handle(),
+        })
+    } else {
+        None
+    };
+
+    Ok((Some(gate), certificate_admission, certificate_listener))
 }
 
 impl<S, W> Layer<S> for AuthLayer<W>
@@ -926,7 +1110,7 @@ where
 
             if req.uri().path() == "/.well-known/auth" {
                 debug!("BRC-104 handshake request at /.well-known/auth");
-                return Ok(handle_handshake(req, &state).await);
+                return Ok(Box::pin(handle_handshake(req, &state)).await);
             }
 
             match extract_validated_auth_headers_strict(req.headers()) {
@@ -957,6 +1141,10 @@ where
     if allow_unauth {
         debug!("No auth headers, passing through with identity 'unknown'");
         let (mut parts, body) = req.into_parts();
+        parts.extensions.insert(AuthenticatedRef {
+            identity_key: Arc::from("unknown"),
+            certificates: Arc::from([]),
+        });
         parts.extensions.insert(Authenticated {
             identity_key: "unknown".to_string(),
             certificates: Vec::new(),
@@ -968,10 +1156,10 @@ where
     }
 }
 
-fn validate_authenticated_request_head(
-    parts: &axum::http::request::Parts,
+fn validate_authenticated_request_head<'a>(
+    parts: &'a axum::http::request::Parts,
     validated: &ValidatedAuthHeaders,
-) -> Result<(), AuthMiddlewareError> {
+) -> Result<Vec<(&'a str, &'a str)>, AuthMiddlewareError> {
     if parts.method.as_str().len() > MAX_METHOD_LEN {
         return Err(AuthMiddlewareError::MalformedRequest(
             "HTTP method exceeds maximum length".to_string(),
@@ -984,10 +1172,13 @@ fn validate_authenticated_request_head(
         ));
     }
 
-    if let Err(err) = extract_and_validate_bound_request_headers(&parts.headers) {
-        warn!(error = %err, "rejected invalid bound request headers");
-        return Err(err);
-    }
+    let sorted_bound_headers = match extract_and_validate_bound_request_headers(&parts.headers) {
+        Ok(headers) => headers,
+        Err(err) => {
+            warn!(error = %err, "rejected invalid bound request headers");
+            return Err(err);
+        }
+    };
 
     // Reject malformed (non-DER) ECDSA signatures with 401 ERR_AUTH_FAILED
     // before buffering the request body or letting ProtoWallet::verify_signature
@@ -999,12 +1190,12 @@ fn validate_authenticated_request_head(
         ));
     }
 
-    Ok(())
+    Ok(sorted_bound_headers)
 }
 
 async fn handle_authenticated_request<S, W>(
     req: Request<Body>,
-    validated: ValidatedAuthHeaders,
+    mut validated: ValidatedAuthHeaders,
     mut inner: S,
     state: &AuthLayerState<W>,
 ) -> Result<Response<Body>, S::Error>
@@ -1021,9 +1212,10 @@ where
     let (mut parts, body) = req.into_parts();
 
     // 1. Validate request target bounds, bound headers, and DER signature before reading body.
-    if let Err(err) = validate_authenticated_request_head(&parts, &validated) {
-        return Ok(err.into_response());
-    }
+    let sorted_bound_headers = match validate_authenticated_request_head(&parts, &validated) {
+        Ok(headers) => headers,
+        Err(err) => return Ok(err.into_response()),
+    };
 
     // 2. Read request body under per-request size limit, timeout, concurrency cap,
     //    and incremental global memory budget.
@@ -1042,14 +1234,10 @@ where
     };
 
     // 3. Build AuthMessage from request (suppress bare trailing `?`, zero-alloc
-    //    borrowed headers, pre-decoded request_id/signature).
+    //    borrowed headers, move pre-decoded signature bytes without cloning).
     let query: Cow<'_, str> = match parts.uri.query().filter(|q| !q.is_empty()) {
         Some(q) => Cow::Owned(format!("?{q}")),
         None => Cow::Borrowed(""),
-    };
-    let sorted_bound_headers = match extract_and_validate_bound_request_headers(&parts.headers) {
-        Ok(h) => h,
-        Err(err) => return Ok(err.into_response()),
     };
     let auth_msg = build_general_auth_message_borrowed(
         parts.method.as_str(),
@@ -1057,20 +1245,22 @@ where
         &query,
         &sorted_bound_headers,
         &body_bytes,
-        &validated,
+        &mut validated,
     );
+    drop(sorted_bound_headers);
+    drop(query);
 
     // 4. Verify request signature via Peer (lock-free, concurrent hot path).
     match state.peer.verify_general_message_for_http(auth_msg).await {
         Ok(GeneralMessageVerification::Authorized) => {}
         Ok(GeneralMessageVerification::CertificateRefusal(refusal)) => {
-            if let Some(refusal_resp) = resolve_certificate_refusal(
+            if let Some(refusal_resp) = Box::pin(resolve_certificate_refusal(
                 refusal,
                 &state.peer,
                 &validated,
                 state.certificate_gate.as_ref(),
                 &state.limits,
-            )
+            ))
             .await
             {
                 return Ok(refusal_resp);
@@ -1096,15 +1286,20 @@ where
     parts
         .extensions
         .insert(AuthenticatedSession { session_nonce });
+    parts.extensions.insert(AuthenticatedRef {
+        identity_key: Arc::from(canonical_identity_key.as_str()),
+        certificates: Arc::clone(&validated_certs),
+    });
     parts.extensions.insert(Authenticated {
         identity_key: canonical_identity_key,
-        certificates: validated_certs,
+        certificates: validated_certs.to_vec(),
     });
 
-    // 6. Re-inject body and invoke downstream handler.
-    let request = Request::from_parts(parts, Body::from(body_bytes));
+    // 6. Re-inject body carrying its BufferBudget reservation so memory
+    //    accounting releases as soon as the handler consumes or drops the
+    //    request body, rather than pinning budget for the full handler latency.
+    let request = Request::from_parts(parts, budgeted_body(body_bytes, body_reservation));
     let service_resp = inner.call(request).await?;
-    drop(body_reservation);
 
     Ok(finish_authenticated_response(service_resp, &state.peer, &validated, &state.limits).await)
 }
@@ -1215,7 +1410,7 @@ async fn authorize_live_session<W: WalletInterface + Clone + 'static>(
 ) -> Option<(
     String,
     String,
-    Result<Vec<VerifiableCertificate>, Response<Body>>,
+    Result<Arc<[VerifiableCertificate]>, Response<Body>>,
 )> {
     let local_session = peer
         .session_by_identifier(&validated.headers.your_nonce)
@@ -1235,7 +1430,7 @@ async fn authorize_live_session<W: WalletInterface + Clone + 'static>(
         return Some((
             local_session.session_nonce,
             canonical_identity_key,
-            Ok(Vec::new()),
+            Ok(Arc::from([])),
         ));
     };
 
@@ -1244,7 +1439,7 @@ async fn authorize_live_session<W: WalletInterface + Clone + 'static>(
         &local_session.session_nonce,
         &local_session.peer_identity_key,
     ) {
-        Some(certs) => Ok(certs.to_vec()),
+        Some(certs) => Ok(certs),
         None => Err(AuthMiddlewareError::CertificateTimeout.into_response()),
     };
 
@@ -1607,6 +1802,7 @@ fn insert_general_auth_headers(
 fn build_general_signed_response(
     mut parts: axum::http::response::Parts,
     body_bytes: Bytes,
+    budget_reservation: Option<BudgetReservation>,
     signed_msg: &AuthMessage,
     request_headers: &ValidatedAuthHeaders,
 ) -> Response<Body> {
@@ -1643,7 +1839,11 @@ fn build_general_signed_response(
         .into_response();
     }
 
-    Response::from_parts(parts, Body::from(body_bytes))
+    let body = match budget_reservation {
+        Some(reservation) => budgeted_body(body_bytes, reservation),
+        None => Body::from(body_bytes),
+    };
+    Response::from_parts(parts, body)
 }
 
 async fn handle_certificate_refusal_signing<W>(
@@ -1694,12 +1894,13 @@ where
             .into_response();
         }
     };
-    build_general_signed_response(parts, body_bytes, &signed_msg, request_headers)
+    build_general_signed_response(parts, body_bytes, None, &signed_msg, request_headers)
 }
 
 async fn sign_general_http_response<W>(
     parts: axum::http::response::Parts,
     body_bytes: Bytes,
+    budget_reservation: Option<BudgetReservation>,
     peer: &Peer<W>,
     request_headers: &ValidatedAuthHeaders,
 ) -> Response<Body>
@@ -1738,7 +1939,13 @@ where
         signed_msg.identity_key
     );
 
-    build_general_signed_response(parts, body_bytes, &signed_msg, request_headers)
+    build_general_signed_response(
+        parts,
+        body_bytes,
+        budget_reservation,
+        &signed_msg,
+        request_headers,
+    )
 }
 
 async fn handle_response_signing<W>(
@@ -1752,7 +1959,7 @@ where
 {
     let (parts, body) = service_resp.into_parts();
 
-    let (body_bytes, _budget_reservation) = match read_bounded_body(
+    let (body_bytes, budget_reservation) = match read_bounded_body(
         &parts.headers,
         body,
         limits.max_response_bytes,
@@ -1774,7 +1981,8 @@ where
                 Ok(c) => c.to_bytes(),
                 Err(_) => return AuthMiddlewareError::ResponseTooLarge.into_response(),
             };
-            return sign_general_http_response(err_parts, err_bytes, peer, request_headers).await;
+            return sign_general_http_response(err_parts, err_bytes, None, peer, request_headers)
+                .await;
         }
         Err(err) => {
             error!(error = %err, "Failed to buffer response body for signing");
@@ -1782,7 +1990,14 @@ where
         }
     };
 
-    sign_general_http_response(parts, body_bytes, peer, request_headers).await
+    sign_general_http_response(
+        parts,
+        body_bytes,
+        Some(budget_reservation),
+        peer,
+        request_headers,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2437,5 +2652,121 @@ mod tests {
             "certificateResponse"
         );
         assert_eq!(message_type_header_value(&MessageType::General), "general");
+    }
+
+    #[tokio::test]
+    async fn budgeted_body_chunks_reports_exact_size_hint_and_releases_on_drop() {
+        use http_body::Body as _;
+
+        let budget = BufferBudget::new(1024 * 1024, 16);
+        let payload_len = BUDGETED_BODY_CHUNK_BYTES * 3 + 123;
+        let payload = Bytes::from(vec![0x42u8; payload_len]);
+        let mut reservation = budget.empty_reservation();
+        reservation.try_add(payload_len).unwrap();
+        assert_eq!(budget.current.load(Ordering::Acquire), payload_len);
+
+        let mut body = budgeted_body(payload.clone(), reservation);
+        assert_eq!(body.size_hint().exact(), Some(payload_len as u64));
+
+        // Pulling only the first frame leaves the reservation alive while the
+        // remaining body has not been drained or dropped.
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(first.len(), BUDGETED_BODY_CHUNK_BYTES);
+        assert_eq!(budget.current.load(Ordering::Acquire), payload_len);
+        assert_eq!(
+            body.size_hint().exact(),
+            Some((payload_len - BUDGETED_BODY_CHUNK_BYTES) as u64)
+        );
+
+        // Dropping the body early immediately releases the full reservation.
+        drop(body);
+        assert_eq!(budget.current.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn auth_layer_drop_releases_state_gate_and_observer_callback_with_surviving_peer() {
+        // 1. Gated layer WITH on_certificates_received callback + surviving Peer.
+        let transport = Arc::new(AxumTransport::new());
+        let peer = Arc::new(Peer::new(MockWallet, transport.clone()));
+        let observer_sentinel = Arc::new(());
+        let observer_weak = Arc::downgrade(&observer_sentinel);
+
+        let config = AuthMiddlewareConfigBuilder::new()
+            .wallet(MockWallet)
+            .trusted_certifiers(vec!["02aabbccdd".to_string()])
+            .session_reap_interval(Duration::from_millis(25))
+            .certificate_authorizer(Box::new(|_, _| {
+                Box::pin(async { crate::CertificateAuthorizationDecision::Accept })
+            }))
+            .on_certificates_received(Box::new(move |_key, _certs| {
+                let _hold = Arc::clone(&observer_sentinel);
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                })
+            }))
+            .build()
+            .unwrap();
+
+        let layer = AuthLayer::from_config(config, peer.clone(), transport.clone())
+            .await
+            .expect("gated layer");
+        let state_weak = Arc::downgrade(&layer.state);
+        assert!(layer.state.certificate_listener.is_some());
+        assert!(layer.state.session_pruner.is_some());
+        assert_eq!(observer_weak.strong_count(), 1);
+
+        drop(layer);
+        // Yield so aborted background tasks finish dropping their captured frames.
+        for _ in 0..10 {
+            if state_weak.strong_count() == 0 && observer_weak.strong_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state_weak.strong_count(),
+            0,
+            "AuthLayerState must be released on drop"
+        );
+        assert_eq!(
+            observer_weak.strong_count(),
+            0,
+            "on_certificates_received callback must be unregistered and dropped even while Peer survives"
+        );
+
+        // 2. Gated layer WITHOUT on_certificates_received must not spawn listener task.
+        let transport2 = Arc::new(AxumTransport::new());
+        let peer2 = Arc::new(Peer::new(MockWallet, transport2.clone()));
+        let config2 = AuthMiddlewareConfigBuilder::new()
+            .wallet(MockWallet)
+            .trusted_certifiers(vec!["02aabbccdd".to_string()])
+            .certificate_authorizer(Box::new(|_, _| {
+                Box::pin(async { crate::CertificateAuthorizationDecision::Accept })
+            }))
+            .build()
+            .unwrap();
+        let layer2 = AuthLayer::from_config(config2, peer2, transport2)
+            .await
+            .expect("gated layer without callback");
+        assert!(
+            layer2.state.certificate_listener.is_none(),
+            "certificate listener must not be spawned when on_certificates_received is None"
+        );
+        assert!(layer2.state.session_pruner.is_some());
+
+        // 3. Ungated AuthLayer::new spawns weak-ref maintenance task and releases on drop.
+        let transport3 = Arc::new(AxumTransport::new());
+        let peer3 = Arc::new(Peer::new(MockWallet, transport3.clone()));
+        let layer3 = AuthLayer::new(peer3.clone(), transport3.clone(), false).expect("plain layer");
+        let state3_weak = Arc::downgrade(&layer3.state);
+        assert!(layer3.state.session_pruner.is_some());
+        drop(layer3);
+        for _ in 0..10 {
+            if state3_weak.strong_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state3_weak.strong_count(), 0);
     }
 }

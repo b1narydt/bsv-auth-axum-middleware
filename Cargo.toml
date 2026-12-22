@@ -37,6 +37,7 @@ axum = { version = "0.8", features = ["json"] }
 bytes = "1"
 tower = "0.5"
 http = "1"
+http-body = "1"
 http-body-util = "0.1"
 
 # Async

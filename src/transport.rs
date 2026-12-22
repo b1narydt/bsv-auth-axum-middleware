@@ -13,11 +13,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::AbortHandle;
 
 use bsv::auth::error::AuthError;
@@ -34,14 +34,52 @@ pub const DEFAULT_PENDING_TIMEOUT: Duration = Duration::from_secs(30);
 /// matching TS `DEFAULT_MAX_PENDING_REQUESTS` (`1_000`).
 pub const DEFAULT_MAX_PENDING_HANDSHAKES: usize = 1_000;
 
+/// Minimum baseline capacity retained when compacting `AxumTransport::pending`.
+const PENDING_SHRINK_BASELINE: usize = 64;
+
+/// Hysteresis multiplier before shrinking `AxumTransport::pending`.
+const PENDING_SHRINK_HYSTERESIS: usize = 4;
+
+/// Maximum poll interval for the legacy `register_pending` sweeper while
+/// legacy deadline entries exist, so dropped receivers are reclaimed promptly
+/// rather than pinned for the full 30-second timeout.
+const LEGACY_SWEEPER_MAX_POLL: Duration = Duration::from_millis(50);
+
 /// Internal entry stored in the pending map.
 struct PendingEntry {
     id: u64,
     sender: oneshot::Sender<AuthMessage>,
-    timeout_handle: Option<AbortHandle>,
+    /// Optional deadline populated only by deprecated [`AxumTransport::register_pending`].
+    /// Primary RAII registrations ([`AxumTransport::try_register_pending`]) have
+    /// `deadline: None` and are cleaned up synchronously on drop.
+    deadline: Option<Instant>,
 }
 
 type PendingMap = Arc<Mutex<HashMap<String, PendingEntry>>>;
+
+fn shrink_pending_map(map: &mut HashMap<String, PendingEntry>) {
+    let target = map.len().max(PENDING_SHRINK_BASELINE);
+    if map.capacity() > target.saturating_mul(PENDING_SHRINK_HYSTERESIS) {
+        map.shrink_to(target);
+    }
+}
+
+/// Remove any entries whose receiver was dropped or whose legacy deadline has
+/// elapsed, then compact the backing hash table if sparse. Returns the earliest
+/// remaining legacy deadline, if any.
+fn sweep_pending_map(map: &mut HashMap<String, PendingEntry>, now: Instant) -> Option<Instant> {
+    let before = map.len();
+    map.retain(|_, entry| {
+        if entry.sender.is_closed() {
+            return false;
+        }
+        entry.deadline.is_none_or(|deadline| now < deadline)
+    });
+    if map.len() != before || map.is_empty() {
+        shrink_pending_map(map);
+    }
+    map.values().filter_map(|entry| entry.deadline).min()
+}
 
 /// RAII handle for a bounded pending handshake registration on [`AxumTransport`].
 ///
@@ -103,11 +141,8 @@ impl Drop for PendingRegistration {
     fn drop(&mut self) {
         let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.get(&self.key).is_some_and(|e| e.id == self.id) {
-            if let Some(old) = guard.remove(&self.key) {
-                if let Some(handle) = old.timeout_handle {
-                    handle.abort();
-                }
-            }
+            let _ = guard.remove(&self.key);
+            shrink_pending_map(&mut guard);
         }
     }
 }
@@ -130,6 +165,23 @@ pub struct AxumTransport {
     pending_timeout: Duration,
     /// Maximum number of concurrent pending registrations. Defaults to 1,000.
     max_pending: usize,
+    /// Wakeup signal for the lazy shared sweeper used only by deprecated `register_pending`.
+    sweeper_notify: Arc<Notify>,
+    /// Drop-cancelled abort handle for the lazy legacy sweeper task, if active.
+    sweeper: Mutex<Option<AbortHandle>>,
+}
+
+impl Drop for AxumTransport {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .sweeper
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 impl std::fmt::Debug for AxumTransport {
@@ -179,6 +231,8 @@ impl AxumTransport {
             incoming_rx: Mutex::new(Some(rx)),
             pending_timeout,
             max_pending: max_pending.max(1),
+            sweeper_notify: Arc::new(Notify::new()),
+            sweeper: Mutex::new(None),
         }
     }
 
@@ -203,6 +257,65 @@ impl AxumTransport {
             .len()
     }
 
+    /// Return the allocated bucket capacity of the internal pending map.
+    #[must_use]
+    pub fn pending_capacity(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .capacity()
+    }
+
+    /// Reclaim closed or expired pending entries and compact the pending map
+    /// if its allocated capacity has grown far beyond its active length.
+    pub(crate) fn maintain_pending(&self) {
+        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = sweep_pending_map(&mut guard, Instant::now());
+    }
+
+    fn ensure_legacy_sweeper(&self) {
+        let mut sweeper_slot = self.sweeper.lock().unwrap_or_else(PoisonError::into_inner);
+        if sweeper_slot
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            drop(sweeper_slot);
+            self.sweeper_notify.notify_one();
+            return;
+        }
+        let weak_pending: Weak<Mutex<HashMap<String, PendingEntry>>> =
+            Arc::downgrade(&self.pending);
+        let notify = Arc::clone(&self.sweeper_notify);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Some(pending) = weak_pending.upgrade() else {
+                    break;
+                };
+                let next_deadline = {
+                    let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                    sweep_pending_map(&mut guard, Instant::now())
+                };
+                let Some(deadline) = next_deadline else {
+                    // No legacy deadline entries remain; exit cleanly so idle
+                    // transports never keep a background sweeper task alive.
+                    break;
+                };
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(LEGACY_SWEEPER_MAX_POLL);
+                if wait.is_zero() {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = notify.notified() => {}
+                    }
+                }
+            }
+        });
+        *sweeper_slot = Some(handle.abort_handle());
+    }
+
     /// Register a bounded pending waiter by nonce, returning an RAII
     /// [`PendingRegistration`] that removes its exact registration on drop.
     ///
@@ -223,6 +336,9 @@ impl AxumTransport {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
         let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.contains_key(&nonce) || guard.len() >= self.max_pending {
+            let _ = sweep_pending_map(&mut guard, Instant::now());
+        }
         if guard.contains_key(&nonce) {
             return Err(AuthMiddlewareError::MalformedRequest(
                 "duplicate in-flight authentication nonce".to_string(),
@@ -235,7 +351,7 @@ impl AxumTransport {
         let entry = PendingEntry {
             id,
             sender: tx,
-            timeout_handle: None,
+            deadline: None,
         };
         guard.insert(nonce.clone(), entry);
         drop(guard);
@@ -253,43 +369,38 @@ impl AxumTransport {
     /// resolves when the `Peer` sends a response for this nonce.
     ///
     /// Prefer [`Self::try_register_pending`] for handshake handlers: this
-    /// compatibility helper spawns a timeout cleanup task (protected against
-    /// ABA races by monotonic registration IDs) and returns an immediately
-    /// closed receiver if `max_pending` is saturated.
+    /// deprecated compatibility helper relies on a lazy shared deadline
+    /// sweeper (aborted on transport drop) rather than synchronous RAII drop
+    /// cleanup, and returns an immediately closed receiver if `max_pending` is
+    /// saturated.
+    #[deprecated(
+        since = "0.5.1",
+        note = "use try_register_pending for RAII zero-task cleanup"
+    )]
     #[allow(clippy::unused_async)]
     pub async fn register_pending(&self, nonce: String) -> oneshot::Receiver<AuthMessage> {
         let (tx, rx) = oneshot::channel();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
 
         let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if !guard.contains_key(&nonce) && guard.len() >= self.max_pending {
-            drop(tx);
-            return rx;
-        }
-
-        let pending = Arc::clone(&self.pending);
-        let key = nonce.clone();
-        let timeout_duration = self.pending_timeout;
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(timeout_duration).await;
-            let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
-            if map.get(&key).is_some_and(|e| e.id == id) {
-                map.remove(&key);
+            let _ = sweep_pending_map(&mut guard, now);
+            if guard.len() >= self.max_pending {
+                drop(tx);
+                return rx;
             }
-        });
-        let timeout_handle = handle.abort_handle();
+        }
 
         let entry = PendingEntry {
             id,
             sender: tx,
-            timeout_handle: Some(timeout_handle),
+            deadline: Some(now + self.pending_timeout),
         };
-        if let Some(old) = guard.insert(nonce, entry) {
-            if let Some(old_handle) = old.timeout_handle {
-                old_handle.abort();
-            }
-        }
+        let _ = guard.insert(nonce, entry);
         drop(guard);
+
+        self.ensure_legacy_sweeper();
 
         rx
     }
@@ -330,17 +441,18 @@ impl Transport for AxumTransport {
             })?
             .to_string();
 
-        let entry = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key)
-            .ok_or_else(|| {
+        let (entry, had_deadline) = {
+            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = guard.remove(&key).ok_or_else(|| {
                 AuthError::TransportError(format!("no pending request for nonce: {key}"))
             })?;
+            let had_deadline = entry.deadline.is_some();
+            shrink_pending_map(&mut guard);
+            (entry, had_deadline)
+        };
 
-        if let Some(handle) = entry.timeout_handle {
-            handle.abort();
+        if had_deadline {
+            self.sweeper_notify.notify_one();
         }
 
         // Deliver the message. If the receiver was dropped, ignore the error.
@@ -601,6 +713,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)]
     async fn test_oneshot_correlation() {
         let transport = AxumTransport::new();
         let oneshot_rx = transport.register_pending("nonce1".to_string()).await;
@@ -647,6 +760,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)]
     async fn test_register_pending_times_out_after_duration() {
         let transport = AxumTransport::with_timeout(Duration::from_millis(100));
         let rx = transport.register_pending("lost-nonce".to_string()).await;
@@ -661,6 +775,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)]
     async fn test_timeout_is_aborted_on_successful_send() {
         let transport = AxumTransport::with_timeout(Duration::from_millis(500));
         let rx = transport.register_pending("nonce-ok".to_string()).await;
@@ -676,6 +791,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(deprecated)]
     async fn test_reregister_cancels_old_timeout() {
         let transport = AxumTransport::with_timeout(Duration::from_secs(10));
         let rx_old = transport.register_pending("dup-key".to_string()).await;
@@ -778,5 +894,57 @@ mod tests {
         };
         let result = transport.send(msg).await;
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn pending_map_compacts_after_burst_churn() {
+        let transport = AxumTransport::with_limits(Duration::from_secs(30), 8_192);
+        let mut regs = Vec::with_capacity(5_000);
+        for i in 0..5_000 {
+            regs.push(
+                transport
+                    .try_register_pending(format!("burst-{i}"))
+                    .expect("register within cap"),
+            );
+        }
+        assert_eq!(transport.pending_len(), 5_000);
+        assert!(transport.pending_capacity() >= 5_000);
+
+        drop(regs);
+        assert_eq!(transport.pending_len(), 0);
+        assert!(
+            transport.pending_capacity() <= 256,
+            "pending map must shrink after burst; got capacity {}",
+            transport.pending_capacity()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn legacy_register_pending_reclaims_dropped_receivers_promptly_without_30s_leak() {
+        let transport = AxumTransport::with_limits(Duration::from_secs(30), 1_024);
+        let mut rxs = Vec::with_capacity(200);
+        for i in 0..200 {
+            rxs.push(transport.register_pending(format!("legacy-drop-{i}")).await);
+        }
+        assert_eq!(transport.pending_len(), 200);
+        drop(rxs);
+
+        // The shared sweeper wakes every <=50ms and removes closed senders
+        // without waiting for the 30-second timeout or spawning 200 timers.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while transport.pending_len() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            transport.pending_len(),
+            0,
+            "dropped legacy receivers must be reclaimed promptly"
+        );
+        assert!(
+            transport.pending_capacity() <= 256,
+            "pending map must shrink after legacy sweep; got capacity {}",
+            transport.pending_capacity()
+        );
     }
 }

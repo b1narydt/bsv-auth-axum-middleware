@@ -49,7 +49,8 @@ pub struct AuthHeaders {
 }
 
 /// Strictly validated auth headers paired with pre-decoded binary fields so
-/// the request/response hot path decodes `request_id` and `signature` once.
+/// the request/response hot path decodes `request_id` and `signature` once
+/// without allocating an unused hex `signature: String`.
 #[derive(Clone, Debug)]
 pub(crate) struct ValidatedAuthHeaders {
     pub(crate) headers: AuthHeaders,
@@ -199,9 +200,16 @@ pub fn extract_auth_headers(headers: &HeaderMap) -> Option<AuthHeaders> {
 /// Single-pass strict extraction and pre-validation of `x-bsv-auth-*` headers,
 /// returning pre-decoded `request_id_bytes` and `signature_bytes` plus
 /// canonical lowercase `identity_key`.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn extract_validated_auth_headers_strict(
     headers: &HeaderMap,
+) -> Result<Option<ValidatedAuthHeaders>, AuthMiddlewareError> {
+    extract_validated_auth_headers_strict_inner(headers, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_validated_auth_headers_strict_inner(
+    headers: &HeaderMap,
+    keep_signature_hex: bool,
 ) -> Result<Option<ValidatedAuthHeaders>, AuthMiddlewareError> {
     const BIT_VERSION: u8 = 1 << 0;
     const BIT_IDENTITY: u8 = 1 << 1;
@@ -365,7 +373,11 @@ pub(crate) fn extract_validated_auth_headers_strict(
             identity_key: identity_key.to_ascii_lowercase(),
             nonce: nonce.to_string(),
             your_nonce: your_nonce.to_string(),
-            signature: signature.to_string(),
+            signature: if keep_signature_hex {
+                signature.to_string()
+            } else {
+                String::new()
+            },
             request_id: request_id.to_string(),
         },
         request_id_bytes,
@@ -391,7 +403,7 @@ pub(crate) fn extract_validated_auth_headers_strict(
 pub fn extract_auth_headers_strict(
     headers: &HeaderMap,
 ) -> Result<Option<AuthHeaders>, AuthMiddlewareError> {
-    extract_validated_auth_headers_strict(headers).map(|opt| opt.map(|v| v.headers))
+    extract_validated_auth_headers_strict_inner(headers, true).map(|opt| opt.map(|v| v.headers))
 }
 
 /// Construct an `AuthMessage` from request details, body bytes, and extracted headers.
@@ -477,7 +489,7 @@ pub(crate) fn build_general_auth_message_borrowed(
     query: &str,
     sorted_bound_headers: &[(&str, &str)],
     body_bytes: &[u8],
-    validated: &ValidatedAuthHeaders,
+    validated: &mut ValidatedAuthHeaders,
 ) -> AuthMessage {
     let payload = crate::payload::serialize_request_payload_borrowed(
         &validated.request_id_bytes,
@@ -511,7 +523,7 @@ pub(crate) fn build_general_auth_message_borrowed(
         certificates: None,
         requested_certificates: None,
         payload: Some(payload),
-        signature: Some(validated.signature_bytes.clone()),
+        signature: Some(std::mem::take(&mut validated.signature_bytes)),
     }
 }
 

@@ -39,6 +39,20 @@ pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// once exceeded), mirroring TS `rawRequestBody.ts` `maxPending`.
 pub const DEFAULT_MAX_CONCURRENT_BODY_READS: usize = 1_000;
 
+/// Default per-session replay seen-nonce cap used by
+/// [`AuthLayer::from_config_standalone`](crate::middleware::AuthLayer::from_config_standalone)
+/// when no explicit [`SessionManager`] is supplied.
+///
+/// Bounding each session to 1,024 remembered nonces instead of the SDK's
+/// 10,000-entry default lowers worst-case active-session RAM across 1,024
+/// concurrent peers by ~10x while remaining ample for concurrent in-flight
+/// HTTP requests.
+pub const DEFAULT_STANDALONE_SEEN_NONCE_CAP: usize = 1_024;
+
+/// Default interval between background session/transport maintenance sweeps
+/// (1 second). Idle sweeps short-circuit when internal maps are empty.
+pub const DEFAULT_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Blocking admission decision returned by a [`CertificateAuthorizer`].
 ///
 /// `Accept` permits the SDK to complete certificate admission for the exact
@@ -133,6 +147,7 @@ impl<W: WalletInterface> std::fmt::Debug for AuthMiddlewareConfig<W> {
             .field("body_read_timeout", &self.body_read_timeout)
             .field("certificate_wait_timeout", &self.certificate_wait_timeout)
             .field("max_certificate_waiters", &self.max_certificate_waiters)
+            .field("session_reap_interval", &self.session_reap_interval)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -226,6 +241,10 @@ pub struct AuthMiddlewareConfig<W: WalletInterface> {
     /// certificate wait gate before returning `503 ERR_AUTH_CAPACITY`.
     /// Defaults to [`DEFAULT_MAX_CERTIFICATE_WAITERS`] (`1_000`).
     pub max_certificate_waiters: usize,
+    /// Interval between background maintenance sweeps that prune expired
+    /// certificate-gate sessions/observations and compact sparse transport
+    /// maps. Defaults to [`DEFAULT_SESSION_REAP_INTERVAL`] (1 second).
+    pub session_reap_interval: Duration,
     /// Optional verbosity for a default `tracing` subscriber.
     ///
     /// When `None` (the default), this crate does not install any tracing
@@ -290,6 +309,7 @@ pub struct AuthMiddlewareConfigBuilder<W: WalletInterface> {
     body_read_timeout: Duration,
     certificate_wait_timeout: Duration,
     max_certificate_waiters: usize,
+    session_reap_interval: Duration,
     log_level: Option<tracing::Level>,
 }
 
@@ -314,6 +334,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             certificate_wait_timeout: Duration::ZERO,
             max_certificate_waiters: DEFAULT_MAX_CERTIFICATE_WAITERS,
+            session_reap_interval: DEFAULT_SESSION_REAP_INTERVAL,
             log_level: None,
         }
     }
@@ -459,6 +480,15 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
         self
     }
 
+    /// Set the interval between background maintenance sweeps that prune
+    /// expired certificate-gate sessions/observations and compact sparse
+    /// internal maps. Must be non-zero.
+    #[must_use]
+    pub fn session_reap_interval(mut self, interval: Duration) -> Self {
+        self.session_reap_interval = interval;
+        self
+    }
+
     /// Set the tracing verbosity for an optional default subscriber.
     ///
     /// Setting this field only records the desired level on the built config —
@@ -521,6 +551,11 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
                 "body_read_timeout must be greater than zero".to_string(),
             ));
         }
+        if self.session_reap_interval.is_zero() {
+            return Err(AuthMiddlewareError::Config(
+                "session_reap_interval must be greater than zero".to_string(),
+            ));
+        }
         if self.max_request_bytes > self.max_total_buffered_bytes {
             return Err(AuthMiddlewareError::Config(
                 "max_request_bytes cannot exceed max_total_buffered_bytes".to_string(),
@@ -554,6 +589,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
             body_read_timeout: self.body_read_timeout,
             certificate_wait_timeout: self.certificate_wait_timeout,
             max_certificate_waiters: self.max_certificate_waiters,
+            session_reap_interval: self.session_reap_interval,
             log_level: self.log_level,
         };
 
