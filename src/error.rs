@@ -87,7 +87,8 @@ pub enum AuthMiddlewareError {
     CertificateRejected(String),
 
     /// Response signing failed during general-message flow. Emits
-    /// `{"status":"error","code":"ERR_RESPONSE_SIGNING_FAILED","description":"<reason>"}`.
+    /// `{"status":"error","code":"ERR_RESPONSE_SIGNING_FAILED","description":"Failed to sign response"}`
+    /// while logging the inner detail server-side.
     #[error("{0}")]
     ResponseSigningFailed(String),
 }
@@ -135,56 +136,80 @@ fn map_bsv_sdk_error(
     }
 }
 
-impl AuthMiddlewareError {
-    fn explicit_error_response(&self) -> Option<axum::response::Response> {
-        use axum::http::{header, HeaderValue, StatusCode};
-        use axum::response::IntoResponse;
+fn sanitized_error_response(
+    status: axum::http::StatusCode,
+    code: &'static str,
+    description: &'static str,
+    error: &AuthMiddlewareError,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
 
-        match self {
-            Self::Unauthorized => Some(
-                (
-                    StatusCode::UNAUTHORIZED,
-                    axum::Json(serde_json::json!({
-                        "status": "error",
-                        "code": "UNAUTHORIZED",
-                        "message": "Mutual-authentication failed!",
-                    })),
-                )
-                    .into_response(),
-            ),
-            Self::CertificateTimeout => Some(
-                (
-                    StatusCode::REQUEST_TIMEOUT,
-                    axum::Json(serde_json::json!({
-                        "status": "error",
-                        "code": "CERTIFICATE_TIMEOUT",
-                        "message": "Certificate request timed out",
-                    })),
-                )
-                    .into_response(),
-            ),
-            Self::CertificateRejected(reason) => Some(
-                (
-                    StatusCode::FORBIDDEN,
-                    axum::Json(serde_json::json!({
-                        "status": "error",
-                        "code": "ERR_CERTIFICATE_REJECTED",
-                        "description": reason,
-                    })),
-                )
-                    .into_response(),
-            ),
-            Self::ResponseSigningFailed(reason) => Some(
+    tracing::warn!(
+        status = status.as_u16(),
+        code,
+        error = %error,
+        "returning sanitized authentication error response"
+    );
+
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "status": "error",
+            "code": code,
+            "description": description,
+        })),
+    )
+        .into_response()
+}
+
+impl axum::response::IntoResponse for AuthMiddlewareError {
+    #[allow(clippy::too_many_lines)]
+    fn into_response(self) -> axum::response::Response {
+        use axum::http::{header, HeaderValue, StatusCode};
+
+        match &self {
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "status": "error",
+                    "code": "UNAUTHORIZED",
+                    "message": "Mutual-authentication failed!",
+                })),
+            )
+                .into_response(),
+            Self::CertificateTimeout => (
+                StatusCode::REQUEST_TIMEOUT,
+                axum::Json(serde_json::json!({
+                    "status": "error",
+                    "code": "CERTIFICATE_TIMEOUT",
+                    "message": "Certificate request timed out",
+                })),
+            )
+                .into_response(),
+            Self::CertificateRejected(reason) => (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "status": "error",
+                    "code": "ERR_CERTIFICATE_REJECTED",
+                    "description": reason,
+                })),
+            )
+                .into_response(),
+            Self::ResponseSigningFailed(reason) => {
+                tracing::error!(
+                    error = %reason,
+                    "returning sanitized response signing failure"
+                );
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     axum::Json(serde_json::json!({
                         "status": "error",
                         "code": "ERR_RESPONSE_SIGNING_FAILED",
-                        "description": reason,
+                        "description": "Failed to sign response",
                     })),
                 )
-                    .into_response(),
-            ),
+                    .into_response()
+            }
             Self::MethodNotAllowed => {
                 let mut resp = (
                     StatusCode::METHOD_NOT_ALLOWED,
@@ -197,91 +222,67 @@ impl AuthMiddlewareError {
                     .into_response();
                 resp.headers_mut()
                     .insert(header::ALLOW, HeaderValue::from_static("POST"));
-                Some(resp)
+                resp
             }
-            _ => None,
-        }
-    }
-}
-
-impl axum::response::IntoResponse for AuthMiddlewareError {
-    fn into_response(self) -> axum::response::Response {
-        use axum::http::StatusCode;
-
-        if let Some(resp) = self.explicit_error_response() {
-            return resp;
-        }
-
-        let (status, code, description): (StatusCode, &'static str, &'static str) = match &self {
-            Self::MalformedRequest(_) => (
+            Self::MalformedRequest(_) => sanitized_error_response(
                 StatusCode::BAD_REQUEST,
                 "ERR_AUTH_MALFORMED",
                 "Malformed authentication request",
+                &self,
             ),
-            Self::PayloadTooLarge => (
+            Self::PayloadTooLarge => sanitized_error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "ERR_PAYLOAD_TOO_LARGE",
                 "Request payload exceeds maximum allowed size",
+                &self,
             ),
-            Self::ResponseTooLarge => (
+            Self::ResponseTooLarge => sanitized_error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "ERR_RESPONSE_TOO_LARGE",
                 "Response payload exceeds maximum allowed size",
+                &self,
             ),
-            Self::UnsupportedContentEncoding => (
+            Self::UnsupportedContentEncoding => sanitized_error_response(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "ERR_UNSUPPORTED_CONTENT_ENCODING",
                 "Unsupported Content-Encoding; only identity is accepted",
+                &self,
             ),
-            Self::CapacityExceeded => (
+            Self::CapacityExceeded => sanitized_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "ERR_AUTH_CAPACITY",
                 "Authentication middleware is temporarily at capacity",
+                &self,
             ),
-            Self::RequestTimeout => (
+            Self::RequestTimeout => sanitized_error_response(
                 StatusCode::REQUEST_TIMEOUT,
                 "ERR_REQUEST_TIMEOUT",
                 "Request timed out",
+                &self,
             ),
-            Self::BsvSdk(e) => map_bsv_sdk_error(e),
-            Self::Transport(_) => (
+            Self::BsvSdk(e) => {
+                let (status, code, description) = map_bsv_sdk_error(e);
+                sanitized_error_response(status, code, description, &self)
+            }
+            Self::Transport(_) => sanitized_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "ERR_TRANSPORT",
                 "Authentication transport error",
+                &self,
             ),
-            Self::Config(_) => (
+            Self::Config(_) => sanitized_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "ERR_CONFIG",
                 "Authentication middleware configuration error",
+                &self,
             ),
-            Self::Payload(_) => (
+            Self::Payload(_) => sanitized_error_response(
                 StatusCode::BAD_REQUEST,
                 "ERR_PAYLOAD",
                 "Invalid authentication payload",
+                &self,
             ),
-            Self::Unauthorized
-            | Self::CertificateTimeout
-            | Self::CertificateRejected(_)
-            | Self::ResponseSigningFailed(_)
-            | Self::MethodNotAllowed => unreachable!("handled in match above"),
-        };
-
-        tracing::warn!(
-            status = status.as_u16(),
-            code,
-            error = %self,
-            "returning sanitized authentication error response"
-        );
-
-        (
-            status,
-            axum::Json(serde_json::json!({
-                "status": "error",
-                "code": code,
-                "description": description,
-            })),
-        )
-            .into_response()
+        }
     }
 }
 
@@ -382,7 +383,11 @@ mod tests {
 
         assert_eq!(json["status"], "error");
         assert_eq!(json["code"], "ERR_RESPONSE_SIGNING_FAILED");
-        assert_eq!(json["description"], "wallet HSM offline");
+        assert_eq!(json["description"], "Failed to sign response");
+        assert!(!json["description"]
+            .as_str()
+            .unwrap()
+            .contains("wallet HSM offline"));
         assert!(json.get("message").is_none());
     }
 

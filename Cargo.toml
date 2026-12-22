@@ -3,7 +3,7 @@ name = "bsv-auth-axum-middleware"
 version = "0.5.0"
 edition = "2021"
 rust-version = "1.88"
-description = "BSV BRC-104 (BRC-103 over HTTP) mutual authentication middleware for axum (port of bsv-auth-actix-middleware)"
+description = "BSV BRC-104 (BRC-103 over HTTP) mutual authentication middleware for axum"
 license-file = "LICENSE"
 repository = "https://github.com/b1narydt/bsv-auth-axum-middleware"
 homepage = "https://github.com/b1narydt/bsv-auth-axum-middleware"
@@ -15,6 +15,10 @@ exclude = ["docs/*"]
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["tracing-init"]
+tracing-init = ["dep:tracing-subscriber"]
 
 [lib]
 name = "bsv_auth_axum_middleware"
@@ -30,6 +34,7 @@ bsv-sdk = { version = "0.8.1", features = ["network"] }
 
 # Axum + tower
 axum = { version = "0.8", features = ["json"] }
+bytes = "1"
 tower = "0.5"
 http = "1"
 http-body-util = "0.1"
@@ -50,7 +55,7 @@ thiserror = "2.0"
 
 # Logging
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
+tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"], optional = true }
 
 # Certificate gating
 dashmap = "6.1"
@@ -60,6 +65,7 @@ indexmap = "2"
 [dev-dependencies]
 tokio = { version = "1.51", features = ["full", "test-util"] }
 reqwest = { version = "0.12", features = ["json"] }
+tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 
 [patch.crates-io]
 bsv-sdk = { git = "https://github.com/b1narydt/bsv-rust-sdk", rev = "ba61a7f603ead1a6dfbf3b370c0741301e09ccab" }

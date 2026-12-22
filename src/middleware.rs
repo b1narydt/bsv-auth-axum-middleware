@@ -14,16 +14,16 @@
 //!    when `allow_unauthenticated` is `false`, or pass through with identity
 //!    `"unknown"`.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
+use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{header, HeaderMap, Method, Request, Response, StatusCode};
 use axum::response::IntoResponse;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine;
 use bsv::auth::certificates::VerifiableCertificate;
 use bsv::auth::peer::{OnCertificatesReceived as PeerOnCertificatesReceived, Peer};
 use bsv::auth::types::{AuthMessage, MessageType};
@@ -32,7 +32,8 @@ use bsv::auth::{
     VerifiedCertificateRefusal,
 };
 use bsv::wallet::interfaces::WalletInterface;
-use http_body_util::{BodyExt, LengthLimitError, Limited};
+use bytes::BytesMut;
+use http_body_util::BodyExt;
 use tokio::sync::oneshot::error::TryRecvError;
 use tower::{Layer, Service};
 use tracing::{debug, error, warn};
@@ -42,17 +43,27 @@ use crate::certificate::{
     DEFAULT_MAX_CERTIFICATE_WAITERS,
 };
 use crate::config::{
-    AuthMiddlewareConfig, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_MAX_HANDSHAKE_BYTES,
-    DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
+    AuthMiddlewareConfig, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_MAX_CONCURRENT_BODY_READS,
+    DEFAULT_MAX_HANDSHAKE_BYTES, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
 };
 use crate::error::AuthMiddlewareError;
 use crate::extractor::{Authenticated, AuthenticatedSession};
 use crate::helpers::{
-    extract_auth_headers_strict, is_canonical_base64, is_valid_compressed_pubkey_hex,
-    try_build_auth_message, AuthHeaders,
+    build_general_auth_message_borrowed, extract_validated_auth_headers_strict,
+    is_valid_compressed_pubkey_hex, is_valid_compressed_pubkey_hex_syntax, is_valid_nonce_base64,
+    ValidatedAuthHeaders,
 };
-use crate::payload::extract_and_validate_headers;
+use crate::payload::{
+    extract_and_validate_bound_request_headers, try_serialize_from_http_response,
+};
 use crate::transport::AxumTransport;
+
+/// Maximum allowed HTTP method length on authenticated requests.
+const MAX_METHOD_LEN: usize = 32;
+
+/// Maximum allowed request target (`path` + `?query`) length on authenticated requests.
+const MAX_URI_LEN: usize = 8_192;
 
 /// Opt-out response extension marker for handlers that manage their own
 /// response transport (such as SSE, chunked streaming, or large downloads)
@@ -74,69 +85,93 @@ pub struct ApplicationManagedResponse;
 // Bounded body buffering & global memory budget
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct BufferBudget {
-    current: Arc<AtomicUsize>,
+    current: AtomicUsize,
     max: usize,
+    active_readers: AtomicUsize,
+    max_readers: usize,
 }
 
 impl BufferBudget {
-    fn new(max: usize) -> Self {
-        Self {
-            current: Arc::new(AtomicUsize::new(0)),
+    fn new(max: usize, max_readers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            current: AtomicUsize::new(0),
             max: max.max(1),
-        }
+            active_readers: AtomicUsize::new(0),
+            max_readers: max_readers.max(1),
+        })
     }
 
-    fn empty_reservation(&self) -> BudgetReservation {
+    fn empty_reservation(self: &Arc<Self>) -> BudgetReservation {
         BudgetReservation {
-            current: Arc::clone(&self.current),
-            max: self.max,
+            budget: Arc::clone(self),
             reserved: 0,
         }
     }
 
-    fn try_reserve(&self, bytes: usize) -> Result<BudgetReservation, AuthMiddlewareError> {
-        let mut res = self.empty_reservation();
-        res.resize(bytes)?;
-        Ok(res)
+    fn try_acquire_reader(self: &Arc<Self>) -> Result<BodyReaderGuard, AuthMiddlewareError> {
+        let mut active = self.active_readers.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = active.checked_add(1) else {
+                return Err(AuthMiddlewareError::CapacityExceeded);
+            };
+            if next > self.max_readers {
+                return Err(AuthMiddlewareError::CapacityExceeded);
+            }
+            match self.active_readers.compare_exchange_weak(
+                active,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Ok(BodyReaderGuard {
+                        budget: Arc::clone(self),
+                    });
+                }
+                Err(actual) => active = actual,
+            }
+        }
+    }
+}
+
+struct BodyReaderGuard {
+    budget: Arc<BufferBudget>,
+}
+
+impl Drop for BodyReaderGuard {
+    fn drop(&mut self) {
+        self.budget.active_readers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 struct BudgetReservation {
-    current: Arc<AtomicUsize>,
-    max: usize,
+    budget: Arc<BufferBudget>,
     reserved: usize,
 }
 
 impl BudgetReservation {
-    fn resize(&mut self, new_bytes: usize) -> Result<(), AuthMiddlewareError> {
-        if new_bytes == self.reserved {
+    fn try_add(&mut self, delta: usize) -> Result<(), AuthMiddlewareError> {
+        if delta == 0 {
             return Ok(());
         }
-        if new_bytes < self.reserved {
-            self.current
-                .fetch_sub(self.reserved - new_bytes, Ordering::AcqRel);
-            self.reserved = new_bytes;
-            return Ok(());
-        }
-        let delta = new_bytes - self.reserved;
-        let mut current = self.current.load(Ordering::Relaxed);
+        let mut current = self.budget.current.load(Ordering::Relaxed);
         loop {
             let Some(next) = current.checked_add(delta) else {
                 return Err(AuthMiddlewareError::CapacityExceeded);
             };
-            if next > self.max {
+            if next > self.budget.max {
                 return Err(AuthMiddlewareError::CapacityExceeded);
             }
-            match self.current.compare_exchange_weak(
+            match self.budget.current.compare_exchange_weak(
                 current,
                 next,
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    self.reserved = new_bytes;
+                    self.reserved += delta;
                     return Ok(());
                 }
                 Err(actual) => current = actual,
@@ -148,12 +183,14 @@ impl BudgetReservation {
 impl Drop for BudgetReservation {
     fn drop(&mut self) {
         if self.reserved > 0 {
-            self.current.fetch_sub(self.reserved, Ordering::AcqRel);
+            self.budget
+                .current
+                .fetch_sub(self.reserved, Ordering::AcqRel);
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct MiddlewareLimits {
     allow_application_managed_responses: bool,
     max_request_bytes: usize,
@@ -162,7 +199,7 @@ struct MiddlewareLimits {
     body_read_timeout: Duration,
     certificate_wait_timeout: Duration,
     max_certificate_waiters: usize,
-    buffer_budget: BufferBudget,
+    buffer_budget: Arc<BufferBudget>,
 }
 
 impl Default for MiddlewareLimits {
@@ -175,7 +212,10 @@ impl Default for MiddlewareLimits {
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             certificate_wait_timeout: Duration::ZERO,
             max_certificate_waiters: DEFAULT_MAX_CERTIFICATE_WAITERS,
-            buffer_budget: BufferBudget::new(DEFAULT_MAX_TOTAL_BUFFERED_BYTES),
+            buffer_budget: BufferBudget::new(
+                DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
+                DEFAULT_MAX_CONCURRENT_BODY_READS,
+            ),
         }
     }
 }
@@ -190,9 +230,18 @@ impl MiddlewareLimits {
             body_read_timeout: config.body_read_timeout,
             certificate_wait_timeout: config.certificate_wait_timeout,
             max_certificate_waiters: config.max_certificate_waiters,
-            buffer_budget: BufferBudget::new(config.max_total_buffered_bytes),
+            buffer_budget: BufferBudget::new(
+                config.max_total_buffered_bytes,
+                config.max_concurrent_body_reads,
+            ),
         }
     }
+}
+
+fn with_connection_close(mut resp: Response<Body>) -> Response<Body> {
+    resp.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    resp
 }
 
 fn validate_request_content_encoding(headers: &HeaderMap) -> Result<(), AuthMiddlewareError> {
@@ -246,55 +295,107 @@ fn parse_declared_content_length(
 
 async fn read_bounded_body(
     headers: &HeaderMap,
-    body: Body,
+    mut body: Body,
     max_bytes: usize,
     timeout: Duration,
-    budget: &BufferBudget,
+    budget: &Arc<BufferBudget>,
     is_response: bool,
 ) -> Result<(Bytes, BudgetReservation), AuthMiddlewareError> {
     if !is_response {
         validate_request_content_encoding(headers)?;
     }
 
+    // Reject declared oversized Content-Length up front without reserving budget.
+    // Never pre-reserve untrusted Content-Length bytes before data arrives: a
+    // slowloris client declaring 1 MiB and sending 0 bytes must not exhaust the
+    // global buffer budget for honest peers.
     let declared_len = parse_declared_content_length(headers, max_bytes, is_response)?;
-    let mut reservation = match declared_len {
-        Some(len) => budget.try_reserve(len)?,
-        None => budget.empty_reservation(),
+
+    // Cap concurrent in-flight body readers to bound slow-body task fan-out.
+    let _reader_guard = budget.try_acquire_reader()?;
+    let mut reservation = budget.empty_reservation();
+
+    let too_large = || {
+        if is_response {
+            AuthMiddlewareError::ResponseTooLarge
+        } else {
+            AuthMiddlewareError::PayloadTooLarge
+        }
     };
 
-    let limited = Limited::new(body, max_bytes);
-    let collected = match tokio::time::timeout(timeout, limited.collect()).await {
-        Ok(Ok(collected)) => collected.to_bytes(),
-        Ok(Err(err)) => {
-            if err.downcast_ref::<LengthLimitError>().is_some() {
-                return Err(if is_response {
-                    AuthMiddlewareError::ResponseTooLarge
-                } else {
-                    AuthMiddlewareError::PayloadTooLarge
-                });
+    let read_result: Result<Bytes, AuthMiddlewareError> = tokio::time::timeout(timeout, async {
+        let mut total_len: usize = 0;
+        let mut single_frame: Option<Bytes> = None;
+        let mut multi_buf: Option<BytesMut> = None;
+
+        while let Some(frame_res) = body.frame().await {
+            let frame = match frame_res {
+                Ok(frame) => frame,
+                Err(err) => {
+                    warn!(error = %err, is_response, "failed to read HTTP body stream");
+                    return Err(if is_response {
+                        AuthMiddlewareError::ResponseSigningFailed(
+                            "Failed to read response body".to_string(),
+                        )
+                    } else {
+                        AuthMiddlewareError::MalformedRequest(
+                            "failed to read request body".to_string(),
+                        )
+                    });
+                }
+            };
+
+            let Ok(data) = frame.into_data() else {
+                // Ignore HTTP trailers; BRC-104 signs body bytes only.
+                continue;
+            };
+            if data.is_empty() {
+                continue;
             }
-            warn!(error = %err, is_response, "failed to read HTTP body stream");
-            return Err(if is_response {
-                AuthMiddlewareError::ResponseSigningFailed(
-                    "Failed to read response body".to_string(),
-                )
-            } else {
-                AuthMiddlewareError::MalformedRequest("failed to read request body".to_string())
-            });
-        }
-        Err(_) => {
-            warn!(is_response, "timed out reading HTTP body");
-            return Err(if is_response {
-                AuthMiddlewareError::ResponseSigningFailed(
-                    "Timed out reading response body".to_string(),
-                )
-            } else {
-                AuthMiddlewareError::RequestTimeout
-            });
-        }
-    };
 
-    reservation.resize(collected.len())?;
+            let new_total = total_len.checked_add(data.len()).ok_or_else(too_large)?;
+            if new_total > max_bytes {
+                return Err(too_large());
+            }
+
+            // Reserve budget incrementally as actual bytes arrive, BEFORE
+            // copying or retaining them.
+            reservation.try_add(data.len())?;
+            total_len = new_total;
+
+            if let Some(ref mut buf) = multi_buf {
+                buf.extend_from_slice(&data);
+            } else if let Some(first) = single_frame.take() {
+                // Only allocate for bytes actually received so untrusted
+                // Content-Length values can never trigger upfront allocation.
+                let mut buf = BytesMut::with_capacity(new_total);
+                buf.extend_from_slice(&first);
+                buf.extend_from_slice(&data);
+                multi_buf = Some(buf);
+            } else {
+                // Zero-copy fast path for single-frame bodies.
+                single_frame = Some(data);
+            }
+        }
+
+        Ok(match multi_buf {
+            Some(buf) => buf.freeze(),
+            None => single_frame.unwrap_or_default(),
+        })
+    })
+    .await
+    .unwrap_or_else(|_| {
+        warn!(is_response, "timed out reading HTTP body");
+        Err(if is_response {
+            AuthMiddlewareError::ResponseSigningFailed(
+                "Timed out reading response body".to_string(),
+            )
+        } else {
+            AuthMiddlewareError::RequestTimeout
+        })
+    });
+
+    let collected = read_result?;
 
     if !is_response {
         if let Some(expected) = declared_len {
@@ -334,7 +435,16 @@ fn message_type_header_value(mt: &MessageType) -> &'static str {
 /// (falling back to `initial_nonce`), and, when present,
 /// `x-bsv-auth-requested-certificates`.
 fn build_non_general_signed_response(msg: &AuthMessage) -> Response<Body> {
-    let body = serde_json::to_vec(msg).unwrap_or_default();
+    let body = match serde_json::to_vec(msg) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            error!(error = %e, "failed to serialize non-general auth response");
+            return AuthMiddlewareError::ResponseSigningFailed(
+                "Failed to serialize auth response".to_string(),
+            )
+            .into_response();
+        }
+    };
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -361,37 +471,65 @@ fn build_non_general_signed_response(msg: &AuthMessage) -> Response<Body> {
                 builder = builder.header("x-bsv-auth-requested-certificates", json);
             }
             Err(e) => {
-                warn!(
-                    "failed to serialise requested_certificates for header: {}",
-                    e
+                error!(
+                    error = %e,
+                    "failed to serialise requested_certificates for handshake header"
                 );
+                return AuthMiddlewareError::ResponseSigningFailed(
+                    "Failed to serialize requested certificates".to_string(),
+                )
+                .into_response();
             }
         }
     }
 
-    builder
-        .body(Body::from(body))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    builder.body(Body::from(body)).unwrap_or_else(|e| {
+        error!(error = %e, "failed to assemble non-general signed HTTP response");
+        AuthMiddlewareError::ResponseSigningFailed("Failed to build auth response".to_string())
+            .into_response()
+    })
 }
 
 // ---------------------------------------------------------------------------
 // AuthLayer (tower Layer)
 // ---------------------------------------------------------------------------
 
-/// Tower Layer that wraps services with BRC-103/104 authentication.
-///
-/// Users register this via `.layer()` on their axum Router.
-#[derive(Clone)]
-pub struct AuthLayer<W: WalletInterface> {
+struct AuthLayerState<W: WalletInterface> {
     peer: Arc<Peer<W>>,
     transport: Arc<AxumTransport>,
     allow_unauthenticated: bool,
-    pub(crate) certificate_gate: Option<CertificateGate>,
+    certificate_gate: Option<CertificateGate>,
     certificate_admission: CertificateAdmissionConfiguration,
     limits: MiddlewareLimits,
     /// Keeps the background session pruner alive while any layer or service clone exists.
     #[allow(dead_code)]
-    session_pruner: Option<Arc<SessionPrunerGuard>>,
+    session_pruner: Option<SessionPrunerGuard>,
+}
+
+/// Tower Layer that wraps services with BRC-103/104 authentication.
+///
+/// Users register this via `.layer()` on their axum Router. Cloning is a
+/// single atomic reference-count increment (`Arc::clone`).
+pub struct AuthLayer<W: WalletInterface> {
+    state: Arc<AuthLayerState<W>>,
+}
+
+impl<W: WalletInterface> Clone for AuthLayer<W> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<W: WalletInterface> std::fmt::Debug for AuthLayer<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthLayer")
+            .field("allow_unauthenticated", &self.state.allow_unauthenticated)
+            .field("certificate_gated", &self.state.certificate_gate.is_some())
+            .field("limits", &self.state.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
@@ -427,27 +565,29 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
                 ))
             })?;
         let layer = Self {
-            peer,
-            transport,
-            allow_unauthenticated,
-            certificate_gate: None,
-            certificate_admission,
-            limits: MiddlewareLimits::default(),
-            session_pruner: None,
+            state: Arc::new(AuthLayerState {
+                peer,
+                transport,
+                allow_unauthenticated,
+                certificate_gate: None,
+                certificate_admission,
+                limits: MiddlewareLimits::default(),
+                session_pruner: None,
+            }),
         };
         layer.validate_certificate_configuration()?;
         Ok(layer)
     }
 
     fn validate_certificate_configuration(&self) -> Result<(), AuthMiddlewareError> {
-        let sdk = self.peer.certificate_admission_configuration();
-        if sdk != self.certificate_admission || !sdk.sealed {
+        let sdk = self.state.peer.certificate_admission_configuration();
+        if sdk != self.state.certificate_admission || !sdk.sealed {
             return Err(AuthMiddlewareError::Config(
                 "Peer certificate admission configuration does not match the sealed middleware generation"
                     .to_string(),
             ));
         }
-        Self::validate_certificate_shape(self.certificate_gate.is_some(), sdk)
+        Self::validate_certificate_shape(self.state.certificate_gate.is_some(), sdk)
     }
 
     fn validate_certificate_shape(
@@ -480,7 +620,7 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
     /// `Some` only when `trusted_certifiers` was non-empty at construction.
     #[must_use]
     pub fn certificate_gate_ref(&self) -> Option<&CertificateGate> {
-        self.certificate_gate.as_ref()
+        self.state.certificate_gate.as_ref()
     }
 
     /// Create a self-contained auth layer directly from [`AuthMiddlewareConfig`],
@@ -574,13 +714,15 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
             };
 
         let layer = Self {
-            peer,
-            transport,
-            allow_unauthenticated: config.allow_unauthenticated,
-            certificate_gate,
-            certificate_admission,
-            limits,
-            session_pruner: session_pruner.map(Arc::new),
+            state: Arc::new(AuthLayerState {
+                peer,
+                transport,
+                allow_unauthenticated: config.allow_unauthenticated,
+                certificate_gate,
+                certificate_admission,
+                limits,
+                session_pruner,
+            }),
         };
         layer.validate_certificate_configuration()?;
         Ok(layer)
@@ -694,13 +836,7 @@ where
     fn layer(&self, inner: S) -> Self::Service {
         AuthService {
             inner,
-            peer: self.peer.clone(),
-            transport: self.transport.clone(),
-            allow_unauthenticated: self.allow_unauthenticated,
-            certificate_gate: self.certificate_gate.clone(),
-            certificate_admission: self.certificate_admission,
-            limits: self.limits.clone(),
-            session_pruner: self.session_pruner.clone(),
+            state: Arc::clone(&self.state),
         }
     }
 }
@@ -710,40 +846,48 @@ where
 // ---------------------------------------------------------------------------
 
 /// Per-request middleware service that intercepts requests.
-#[derive(Clone)]
 pub struct AuthService<S, W: WalletInterface> {
     inner: S,
-    peer: Arc<Peer<W>>,
-    transport: Arc<AxumTransport>,
-    allow_unauthenticated: bool,
-    certificate_gate: Option<CertificateGate>,
-    certificate_admission: CertificateAdmissionConfiguration,
-    limits: MiddlewareLimits,
-    /// Keeps the background session pruner alive while any service clone exists.
-    #[allow(dead_code)]
-    session_pruner: Option<Arc<SessionPrunerGuard>>,
+    state: Arc<AuthLayerState<W>>,
+}
+
+impl<S: Clone, W: WalletInterface> Clone for AuthService<S, W> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<S, W: WalletInterface> std::fmt::Debug for AuthService<S, W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthService")
+            .field("allow_unauthenticated", &self.state.allow_unauthenticated)
+            .field("certificate_gated", &self.state.certificate_gate.is_some())
+            .field("limits", &self.state.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 fn verify_sealed_certificate_config<W: WalletInterface + 'static>(
-    peer: &Peer<W>,
-    certificate_gate: Option<&CertificateGate>,
-    certificate_admission: CertificateAdmissionConfiguration,
+    state: &AuthLayerState<W>,
 ) -> bool {
-    let sdk = peer.certificate_admission_configuration();
-    let valid = sdk == certificate_admission
+    let sdk = state.peer.certificate_admission_configuration();
+    let valid = sdk == state.certificate_admission
         && sdk.sealed
-        && if certificate_gate.is_some() {
+        && if state.certificate_gate.is_some() {
             sdk.certificates_required && sdk.authorizer_configured
         } else {
             !sdk.certificates_required
         };
     if !valid {
         error!(
-            gate_configured = certificate_gate.is_some(),
+            gate_configured = state.certificate_gate.is_some(),
             sdk_certificates_required = sdk.certificates_required,
             sdk_authorizer_configured = sdk.authorizer_configured,
             sdk_certificate_generation = sdk.generation,
-            expected_certificate_generation = certificate_admission.generation,
+            expected_certificate_generation = state.certificate_admission.generation,
             sdk_certificate_sealed = sdk.sealed,
             "certificate admission configuration changed after layer construction"
         );
@@ -769,19 +913,10 @@ where
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let inner = self.inner.clone();
-        let peer = self.peer.clone();
-        let transport = self.transport.clone();
-        let allow_unauth = self.allow_unauthenticated;
-        let certificate_gate = self.certificate_gate.clone();
-        let certificate_admission = self.certificate_admission;
-        let limits = self.limits.clone();
+        let state = Arc::clone(&self.state);
 
         Box::pin(async move {
-            if !verify_sealed_certificate_config(
-                &peer,
-                certificate_gate.as_ref(),
-                certificate_admission,
-            ) {
+            if !verify_sealed_certificate_config(&state) {
                 return Ok(AuthMiddlewareError::Config(
                     "certificate admission configuration is inconsistent with the middleware layer"
                         .to_string(),
@@ -791,22 +926,16 @@ where
 
             if req.uri().path() == "/.well-known/auth" {
                 debug!("BRC-104 handshake request at /.well-known/auth");
-                return Ok(handle_handshake(req, transport, peer, certificate_gate, &limits).await);
+                return Ok(handle_handshake(req, &state).await);
             }
 
-            match extract_auth_headers_strict(req.headers()) {
-                Ok(Some(headers)) => {
-                    handle_authenticated_request(
-                        req,
-                        headers,
-                        inner,
-                        peer,
-                        certificate_gate,
-                        &limits,
-                    )
-                    .await
+            match extract_validated_auth_headers_strict(req.headers()) {
+                Ok(Some(validated)) => {
+                    handle_authenticated_request(req, validated, inner, &state).await
                 }
-                Ok(None) => handle_unauthenticated_request(req, inner, allow_unauth).await,
+                Ok(None) => {
+                    handle_unauthenticated_request(req, inner, state.allow_unauthenticated).await
+                }
                 Err(err) => {
                     warn!(error = %err, "rejected malformed x-bsv-auth-* headers");
                     Ok(err.into_response())
@@ -839,13 +968,45 @@ where
     }
 }
 
+fn validate_authenticated_request_head(
+    parts: &axum::http::request::Parts,
+    validated: &ValidatedAuthHeaders,
+) -> Result<(), AuthMiddlewareError> {
+    if parts.method.as_str().len() > MAX_METHOD_LEN {
+        return Err(AuthMiddlewareError::MalformedRequest(
+            "HTTP method exceeds maximum length".to_string(),
+        ));
+    }
+    let query_len = parts.uri.query().map_or(0, |q| q.len().saturating_add(1));
+    if parts.uri.path().len().saturating_add(query_len) > MAX_URI_LEN {
+        return Err(AuthMiddlewareError::MalformedRequest(
+            "request URI exceeds maximum length".to_string(),
+        ));
+    }
+
+    if let Err(err) = extract_and_validate_bound_request_headers(&parts.headers) {
+        warn!(error = %err, "rejected invalid bound request headers");
+        return Err(err);
+    }
+
+    // Reject malformed (non-DER) ECDSA signatures with 401 ERR_AUTH_FAILED
+    // before buffering the request body or letting ProtoWallet::verify_signature
+    // bubble a Primitives parse error as 500 (conformance vector auth.brc31-handshake.8).
+    if bsv::primitives::signature::Signature::from_der(&validated.signature_bytes).is_err() {
+        warn!("Rejected non-DER ECDSA signature on authenticated request");
+        return Err(AuthMiddlewareError::BsvSdk(
+            bsv::auth::AuthError::InvalidSignature("invalid DER signature".to_string()),
+        ));
+    }
+
+    Ok(())
+}
+
 async fn handle_authenticated_request<S, W>(
     req: Request<Body>,
-    headers: AuthHeaders,
+    validated: ValidatedAuthHeaders,
     mut inner: S,
-    peer: Arc<Peer<W>>,
-    certificate_gate: Option<CertificateGate>,
-    limits: &MiddlewareLimits,
+    state: &AuthLayerState<W>,
 ) -> Result<Response<Body>, S::Error>
 where
     S: Service<Request<Body>, Response = Response<Body>> + Send + 'static,
@@ -853,80 +1014,62 @@ where
     W: WalletInterface + Clone + 'static,
 {
     debug!(
-        identity_key = %headers.identity_key,
+        identity_key = %validated.headers.identity_key,
         "Authenticated request detected"
     );
 
     let (mut parts, body) = req.into_parts();
 
-    // 1. Validate bound HTTP headers before reading the body.
-    let raw_headers = match extract_and_validate_headers(&parts.headers) {
-        Ok(h) => h,
-        Err(err) => {
-            warn!(error = %err, "rejected invalid bound request headers");
-            return Ok(err.into_response());
-        }
-    };
+    // 1. Validate request target bounds, bound headers, and DER signature before reading body.
+    if let Err(err) = validate_authenticated_request_head(&parts, &validated) {
+        return Ok(err.into_response());
+    }
 
-    // 2. Read request body under per-request size limit, timeout, and global budget.
+    // 2. Read request body under per-request size limit, timeout, concurrency cap,
+    //    and incremental global memory budget.
     let (body_bytes, body_reservation) = match read_bounded_body(
         &parts.headers,
         body,
-        limits.max_request_bytes,
-        limits.body_read_timeout,
-        &limits.buffer_budget,
+        state.limits.max_request_bytes,
+        state.limits.body_read_timeout,
+        &state.limits.buffer_budget,
         false,
     )
     .await
     {
         Ok(res) => res,
-        Err(err) => return Ok(err.into_response()),
+        Err(err) => return Ok(with_connection_close(err.into_response())),
     };
 
-    // 3. Build AuthMessage from request (suppress bare trailing `?`).
-    let query = parts
-        .uri
-        .query()
-        .filter(|q| !q.is_empty())
-        .map(|q| format!("?{q}"))
-        .unwrap_or_default();
-    let auth_msg = match try_build_auth_message(
+    // 3. Build AuthMessage from request (suppress bare trailing `?`, zero-alloc
+    //    borrowed headers, pre-decoded request_id/signature).
+    let query: Cow<'_, str> = match parts.uri.query().filter(|q| !q.is_empty()) {
+        Some(q) => Cow::Owned(format!("?{q}")),
+        None => Cow::Borrowed(""),
+    };
+    let sorted_bound_headers = match extract_and_validate_bound_request_headers(&parts.headers) {
+        Ok(h) => h,
+        Err(err) => return Ok(err.into_response()),
+    };
+    let auth_msg = build_general_auth_message_borrowed(
         parts.method.as_str(),
         parts.uri.path(),
         &query,
-        &raw_headers,
+        &sorted_bound_headers,
         &body_bytes,
-        &headers,
-    ) {
-        Ok(msg) => msg,
-        Err(err) => return Ok(err.into_response()),
-    };
-
-    // Reject malformed (non-DER) ECDSA signatures with 401 ERR_AUTH_FAILED
-    // rather than letting ProtoWallet::verify_signature bubble a Primitives
-    // parse error as 500 (conformance vector auth.brc31-handshake.8).
-    if let Some(ref sig_bytes) = auth_msg.signature {
-        if bsv::primitives::signature::Signature::from_der(sig_bytes).is_err() {
-            warn!("Rejected non-DER ECDSA signature on authenticated request");
-            return Ok(
-                AuthMiddlewareError::BsvSdk(bsv::auth::AuthError::InvalidSignature(
-                    "invalid DER signature".to_string(),
-                ))
-                .into_response(),
-            );
-        }
-    }
+        &validated,
+    );
 
     // 4. Verify request signature via Peer (lock-free, concurrent hot path).
-    match peer.verify_general_message_for_http(auth_msg).await {
+    match state.peer.verify_general_message_for_http(auth_msg).await {
         Ok(GeneralMessageVerification::Authorized) => {}
         Ok(GeneralMessageVerification::CertificateRefusal(refusal)) => {
             if let Some(refusal_resp) = resolve_certificate_refusal(
                 refusal,
-                &peer,
-                &headers,
-                certificate_gate.as_ref(),
-                limits,
+                &state.peer,
+                &validated,
+                state.certificate_gate.as_ref(),
+                &state.limits,
             )
             .await
             {
@@ -940,8 +1083,8 @@ where
     }
 
     // 5. Re-select exact local session and read validated certificates for it.
-    let Some((session_nonce, validated_certs)) =
-        authorize_live_session(&peer, &headers, certificate_gate.as_ref()).await
+    let Some((session_nonce, canonical_identity_key, validated_certs)) =
+        authorize_live_session(&state.peer, &validated, state.certificate_gate.as_ref()).await
     else {
         return Ok(AuthMiddlewareError::Unauthorized.into_response());
     };
@@ -954,7 +1097,7 @@ where
         .extensions
         .insert(AuthenticatedSession { session_nonce });
     parts.extensions.insert(Authenticated {
-        identity_key: headers.identity_key.clone(),
+        identity_key: canonical_identity_key,
         certificates: validated_certs,
     });
 
@@ -963,13 +1106,13 @@ where
     let service_resp = inner.call(request).await?;
     drop(body_reservation);
 
-    Ok(finish_authenticated_response(service_resp, peer, &headers, limits).await)
+    Ok(finish_authenticated_response(service_resp, &state.peer, &validated, &state.limits).await)
 }
 
 async fn finish_authenticated_response<W: WalletInterface + 'static>(
     service_resp: Response<Body>,
-    peer: Arc<Peer<W>>,
-    headers: &AuthHeaders,
+    peer: &Peer<W>,
+    validated: &ValidatedAuthHeaders,
     limits: &MiddlewareLimits,
 ) -> Response<Body> {
     // Honour two-sided ApplicationManagedResponse opt-in (fail closed when disabled).
@@ -993,13 +1136,13 @@ async fn finish_authenticated_response<W: WalletInterface + 'static>(
     }
 
     // Buffer bounded response, sign, and attach BRC-104 headers.
-    handle_response_signing(service_resp, peer, headers, limits).await
+    handle_response_signing(service_resp, peer, validated, limits).await
 }
 
 async fn resolve_certificate_refusal<W: WalletInterface + Clone + 'static>(
     refusal: VerifiedCertificateRefusal,
-    peer: &Arc<Peer<W>>,
-    headers: &AuthHeaders,
+    peer: &Peer<W>,
+    validated: &ValidatedAuthHeaders,
     certificate_gate: Option<&CertificateGate>,
     limits: &MiddlewareLimits,
 ) -> Option<Response<Body>> {
@@ -1009,8 +1152,8 @@ async fn resolve_certificate_refusal<W: WalletInterface + Clone + 'static>(
         if let Some(gate) = certificate_gate {
             match gate
                 .wait_for_session_decision(
-                    &headers.your_nonce,
-                    &headers.identity_key,
+                    &validated.headers.your_nonce,
+                    &validated.headers.identity_key,
                     limits.certificate_wait_timeout,
                     limits.max_certificate_waiters,
                 )
@@ -1023,14 +1166,23 @@ async fn resolve_certificate_refusal<W: WalletInterface + Clone + 'static>(
                     return None;
                 }
                 Ok(SessionWaitOutcome::Rejected(reason)) => {
-                    return Some(AuthMiddlewareError::CertificateRejected(reason).into_response());
+                    return Some(
+                        handle_certificate_refusal_signing(
+                            AuthMiddlewareError::CertificateRejected(reason).into_response(),
+                            peer,
+                            validated,
+                            refusal,
+                            true,
+                        )
+                        .await,
+                    );
                 }
                 Ok(SessionWaitOutcome::TimedOut) => {
                     return Some(
                         handle_certificate_refusal_signing(
                             AuthMiddlewareError::CertificateTimeout.into_response(),
-                            Arc::clone(peer),
-                            headers,
+                            peer,
+                            validated,
                             refusal,
                             true,
                         )
@@ -1051,67 +1203,65 @@ async fn resolve_certificate_refusal<W: WalletInterface + Clone + 'static>(
         }
     };
     Some(
-        handle_certificate_refusal_signing(
-            error.into_response(),
-            Arc::clone(peer),
-            headers,
-            refusal,
-            false,
-        )
-        .await,
+        handle_certificate_refusal_signing(error.into_response(), peer, validated, refusal, false)
+            .await,
     )
 }
 
 async fn authorize_live_session<W: WalletInterface + Clone + 'static>(
     peer: &Peer<W>,
-    headers: &AuthHeaders,
+    validated: &ValidatedAuthHeaders,
     certificate_gate: Option<&CertificateGate>,
-) -> Option<(String, Result<Vec<VerifiableCertificate>, Response<Body>>)> {
+) -> Option<(
+    String,
+    String,
+    Result<Vec<VerifiableCertificate>, Response<Body>>,
+)> {
     let local_session = peer
-        .session_by_identifier(&headers.your_nonce)
+        .session_by_identifier(&validated.headers.your_nonce)
         .await
         .filter(|session| {
-            session.session_nonce == headers.your_nonce
+            session.session_nonce == validated.headers.your_nonce
                 && session.is_authenticated
                 && session
                     .peer_identity_key
-                    .eq_ignore_ascii_case(&headers.identity_key)
+                    .eq_ignore_ascii_case(&validated.headers.identity_key)
         })?;
 
-    if peer
-        .session_peer_identity_for(&headers.your_nonce)
-        .await
-        .as_deref()
-        != Some(local_session.peer_identity_key.as_str())
-    {
-        return None;
-    }
+    let canonical_identity_key = local_session.peer_identity_key.to_ascii_lowercase();
 
-    let validated_certs = match certificate_gate {
-        Some(gate) => match gate
-            .validated_for_session(
-                &local_session.session_nonce,
-                &local_session.peer_identity_key,
-            )
-            .await
-        {
-            Some(certs) => Ok(certs),
-            None => Err(AuthMiddlewareError::CertificateTimeout.into_response()),
-        },
-        None => Ok(Vec::new()),
+    let Some(gate) = certificate_gate else {
+        // Ungated hot path: single SDK session-manager read lock, zero gate locks.
+        return Some((
+            local_session.session_nonce,
+            canonical_identity_key,
+            Ok(Vec::new()),
+        ));
+    };
+
+    // Gated hot path: lock-free OnceLock read on the committed certificate batch.
+    let validated_certs = match gate.validated_for_session_arc(
+        &local_session.session_nonce,
+        &local_session.peer_identity_key,
+    ) {
+        Some(certs) => Ok(certs.to_vec()),
+        None => Err(AuthMiddlewareError::CertificateTimeout.into_response()),
     };
 
     // Re-check liveness in case the session was evicted while inspecting gate state.
     if peer
-        .session_peer_identity_for(&headers.your_nonce)
+        .session_peer_identity_for(&validated.headers.your_nonce)
         .await
-        .as_deref()
-        != Some(local_session.peer_identity_key.as_str())
+        .is_none_or(|id| !id.eq_ignore_ascii_case(&local_session.peer_identity_key))
     {
         return None;
     }
 
-    Some((local_session.session_nonce, validated_certs))
+    Some((
+        local_session.session_nonce,
+        canonical_identity_key,
+        validated_certs,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,16 +1288,13 @@ fn validate_handshake_content_type(headers: &HeaderMap) -> Result<(), AuthMiddle
 
 async fn handle_handshake<W: WalletInterface + Clone + 'static>(
     req: Request<Body>,
-    transport: Arc<AxumTransport>,
-    peer: Arc<Peer<W>>,
-    certificate_gate: Option<CertificateGate>,
-    limits: &MiddlewareLimits,
+    state: &AuthLayerState<W>,
 ) -> Response<Body> {
     if req.method() != Method::POST {
         return AuthMiddlewareError::MethodNotAllowed.into_response();
     }
 
-    if let Err(err) = extract_and_validate_headers(req.headers()) {
+    if let Err(err) = extract_and_validate_bound_request_headers(req.headers()) {
         warn!(error = %err, "rejected invalid headers on /.well-known/auth");
         return err.into_response();
     }
@@ -1157,18 +1304,18 @@ async fn handle_handshake<W: WalletInterface + Clone + 'static>(
     }
 
     let (parts, body) = req.into_parts();
-    let (body_bytes, _body_reservation) = match read_bounded_body(
+    let (body_bytes, body_reservation) = match read_bounded_body(
         &parts.headers,
         body,
-        limits.max_handshake_bytes,
-        limits.body_read_timeout,
-        &limits.buffer_budget,
+        state.limits.max_handshake_bytes,
+        state.limits.body_read_timeout,
+        &state.limits.buffer_budget,
         false,
     )
     .await
     {
         Ok(res) => res,
-        Err(err) => return err.into_response(),
+        Err(err) => return with_connection_close(err.into_response()),
     };
 
     let auth_msg: AuthMessage = match serde_json::from_slice(&body_bytes) {
@@ -1179,6 +1326,24 @@ async fn handle_handshake<W: WalletInterface + Clone + 'static>(
                 .into_response();
         }
     };
+
+    // Release raw handshake body bytes and global buffer budget immediately
+    // after JSON deserialization, before awaiting peer dispatch or responses.
+    drop(body_bytes);
+    drop(body_reservation);
+
+    // Enforce protocol version and compressed public-key syntax across all
+    // handshake message types before dispatching into the SDK.
+    if auth_msg.version != "0.1" {
+        return AuthMiddlewareError::MalformedRequest("unsupported auth version".to_string())
+            .into_response();
+    }
+    if !is_valid_compressed_pubkey_hex_syntax(&auth_msg.identity_key) {
+        return AuthMiddlewareError::MalformedRequest(
+            "invalid identityKey in handshake auth message".to_string(),
+        )
+        .into_response();
+    }
 
     debug!(
         "Auth message at /.well-known/auth: type={:?}, identity_key={}",
@@ -1193,13 +1358,18 @@ async fn handle_handshake<W: WalletInterface + Clone + 'static>(
             .into_response()
         }
         MessageType::CertificateResponse => {
-            handle_certificate_response_handshake(auth_msg, &peer, certificate_gate.as_ref()).await
+            handle_certificate_response_handshake(
+                auth_msg,
+                &state.peer,
+                state.certificate_gate.as_ref(),
+            )
+            .await
         }
         MessageType::CertificateRequest => {
-            handle_certificate_request_handshake(auth_msg, &transport, &peer).await
+            handle_certificate_request_handshake(auth_msg, &state.transport, &state.peer).await
         }
         MessageType::InitialRequest => {
-            handle_initial_request_handshake(auth_msg, &transport, &peer).await
+            handle_initial_request_handshake(auth_msg, &state.transport, &state.peer).await
         }
     }
 }
@@ -1236,6 +1406,13 @@ async fn handle_certificate_response_handshake<W: WalletInterface + Clone + 'sta
             .into_response();
     }
 
+    if !is_valid_compressed_pubkey_hex(&auth_msg.identity_key) {
+        return AuthMiddlewareError::MalformedRequest(
+            "invalid identityKey in certificateResponse".to_string(),
+        )
+        .into_response();
+    }
+
     if let Err(err) = validate_der_signature(auth_msg.signature.as_deref()) {
         warn!(error = %err, "rejected certificateResponse with missing or non-DER signature");
         return err.into_response();
@@ -1256,6 +1433,13 @@ async fn handle_certificate_request_handshake<W: WalletInterface + Clone + 'stat
     transport: &Arc<AxumTransport>,
     peer: &Arc<Peer<W>>,
 ) -> Response<Body> {
+    if !is_valid_compressed_pubkey_hex(&auth_msg.identity_key) {
+        return AuthMiddlewareError::MalformedRequest(
+            "invalid identityKey in certificateRequest".to_string(),
+        )
+        .into_response();
+    }
+
     if let Err(err) = validate_der_signature(auth_msg.signature.as_deref()) {
         warn!(error = %err, "rejected certificateRequest with missing or non-DER signature");
         return err.into_response();
@@ -1275,10 +1459,10 @@ async fn handle_certificate_request_handshake<W: WalletInterface + Clone + 'stat
     let Some(cert_key) = session_peer_nonce
         .or_else(|| auth_msg.initial_nonce.clone())
         .or_else(|| auth_msg.nonce.clone())
-        .filter(|k| !k.is_empty())
+        .filter(|k| is_valid_nonce_base64(k))
     else {
         return AuthMiddlewareError::MalformedRequest(
-            "certificateRequest missing correlation nonce".to_string(),
+            "certificateRequest missing or invalid correlation nonce".to_string(),
         )
         .into_response();
     };
@@ -1313,10 +1497,6 @@ async fn handle_initial_request_handshake<W: WalletInterface + Clone + 'static>(
     transport: &Arc<AxumTransport>,
     peer: &Arc<Peer<W>>,
 ) -> Response<Body> {
-    if auth_msg.version != "0.1" {
-        return AuthMiddlewareError::MalformedRequest("unsupported auth version".to_string())
-            .into_response();
-    }
     if !is_valid_compressed_pubkey_hex(&auth_msg.identity_key) {
         return AuthMiddlewareError::MalformedRequest(
             "invalid identityKey in initialRequest".to_string(),
@@ -1326,7 +1506,7 @@ async fn handle_initial_request_handshake<W: WalletInterface + Clone + 'static>(
     let Some(nonce) = auth_msg
         .initial_nonce
         .clone()
-        .filter(|n| is_canonical_base64(n, None))
+        .filter(|n| is_valid_nonce_base64(n))
     else {
         return AuthMiddlewareError::MalformedRequest(
             "missing or invalid initialNonce in initialRequest".to_string(),
@@ -1372,84 +1552,127 @@ async fn handle_initial_request_handshake<W: WalletInterface + Clone + 'static>(
 // Response signing
 // ---------------------------------------------------------------------------
 
-fn build_general_signed_response(
-    status: StatusCode,
-    response_headers: &HeaderMap,
-    body_bytes: Vec<u8>,
+fn insert_general_auth_headers(
+    headers: &mut HeaderMap,
     signed_msg: &AuthMessage,
-    request_headers: &AuthHeaders,
-) -> Response<Body> {
-    let mut builder = Response::builder().status(status);
-
-    for (key, value) in response_headers {
-        builder = builder.header(key, value);
-    }
-
-    builder = builder
-        .header("x-bsv-auth-version", &signed_msg.version)
-        .header("x-bsv-auth-identity-key", &signed_msg.identity_key)
-        .header("x-bsv-auth-request-id", &request_headers.request_id);
+    request_headers: &ValidatedAuthHeaders,
+) -> Result<(), String> {
+    headers.insert(
+        HeaderName::from_static("x-bsv-auth-version"),
+        HeaderValue::try_from(signed_msg.version.as_str()).map_err(|e| e.to_string())?,
+    );
+    headers.insert(
+        HeaderName::from_static("x-bsv-auth-identity-key"),
+        HeaderValue::try_from(signed_msg.identity_key.as_str()).map_err(|e| e.to_string())?,
+    );
+    headers.insert(
+        HeaderName::from_static("x-bsv-auth-request-id"),
+        HeaderValue::try_from(request_headers.headers.request_id.as_str())
+            .map_err(|e| e.to_string())?,
+    );
 
     if let Some(ref n) = signed_msg.nonce {
-        builder = builder.header("x-bsv-auth-nonce", n);
+        headers.insert(
+            HeaderName::from_static("x-bsv-auth-nonce"),
+            HeaderValue::try_from(n.as_str()).map_err(|e| e.to_string())?,
+        );
     }
     if let Some(ref yn) = signed_msg.your_nonce {
-        builder = builder.header("x-bsv-auth-your-nonce", yn);
+        headers.insert(
+            HeaderName::from_static("x-bsv-auth-your-nonce"),
+            HeaderValue::try_from(yn.as_str()).map_err(|e| e.to_string())?,
+        );
     }
     if let Some(ref sig) = signed_msg.signature {
-        builder = builder.header("x-bsv-auth-signature", hex::encode(sig));
+        headers.insert(
+            HeaderName::from_static("x-bsv-auth-signature"),
+            HeaderValue::try_from(hex::encode(sig)).map_err(|e| e.to_string())?,
+        );
     }
 
     // TS general branch emits `x-bsv-auth-requested-certificates` when the
     // outgoing AuthMessage carries requestedCertificates. The general branch
     // does not emit `x-bsv-auth-message-type`.
     if let Some(ref req_certs) = signed_msg.requested_certificates {
-        match serde_json::to_string(req_certs) {
-            Ok(json) => {
-                builder = builder.header("x-bsv-auth-requested-certificates", json);
-            }
-            Err(e) => {
-                warn!(
-                    "failed to serialise requested_certificates for general response header: {}",
-                    e
-                );
-            }
-        }
+        let json = serde_json::to_string(req_certs).map_err(|e| e.to_string())?;
+        headers.insert(
+            HeaderName::from_static("x-bsv-auth-requested-certificates"),
+            HeaderValue::try_from(json).map_err(|e| e.to_string())?,
+        );
     }
 
-    builder
-        .body(Body::from(body_bytes))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    Ok(())
+}
+
+fn build_general_signed_response(
+    mut parts: axum::http::response::Parts,
+    body_bytes: Bytes,
+    signed_msg: &AuthMessage,
+    request_headers: &ValidatedAuthHeaders,
+) -> Response<Body> {
+    // Strip any handler-injected `x-bsv-auth*` headers so the middleware's
+    // authoritative BRC-104 headers can never be duplicated or spoofed.
+    let auth_header_names: Vec<HeaderName> = parts
+        .headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-bsv-auth"))
+        .cloned()
+        .collect();
+    for name in auth_header_names {
+        parts.headers.remove(&name);
+    }
+
+    // The response body is now a buffered `Bytes` payload; remove stale
+    // `transfer-encoding` and mismatched `content-length` headers.
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    if parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|len| len != body_bytes.len())
+    {
+        parts.headers.remove(header::CONTENT_LENGTH);
+    }
+
+    if let Err(err) = insert_general_auth_headers(&mut parts.headers, signed_msg, request_headers) {
+        error!(error = %err, "failed to attach BRC-104 response auth headers");
+        return AuthMiddlewareError::ResponseSigningFailed(
+            "Failed to attach auth headers".to_string(),
+        )
+        .into_response();
+    }
+
+    Response::from_parts(parts, Body::from(body_bytes))
 }
 
 async fn handle_certificate_refusal_signing<W>(
     refusal_resp: Response<Body>,
-    peer: Arc<Peer<W>>,
-    request_headers: &AuthHeaders,
+    peer: &Peer<W>,
+    request_headers: &ValidatedAuthHeaders,
     refusal: VerifiedCertificateRefusal,
     fallback_unsigned_on_state_change: bool,
 ) -> Response<Body>
 where
     W: WalletInterface + 'static,
 {
-    let status = refusal_resp.status();
-    let response_headers = refusal_resp.headers().clone();
-    let body_bytes = match refusal_resp.into_body().collect().await {
-        Ok(c) => c.to_bytes().to_vec(),
+    let (parts, body) = refusal_resp.into_parts();
+    let body_bytes = match body.collect().await {
+        Ok(c) => c.to_bytes(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let Ok(request_nonce_bytes) = BASE64.decode(&request_headers.request_id) else {
-        return AuthMiddlewareError::ResponseSigningFailed(
-            "Invalid request identifier for response signing".to_string(),
-        )
-        .into_response();
-    };
-    let response_payload = crate::payload::serialize_from_http_response(
-        &request_nonce_bytes,
-        status,
-        &response_headers,
+    let response_payload = match try_serialize_from_http_response(
+        &request_headers.request_id_bytes,
+        parts.status,
+        &parts.headers,
         &body_bytes,
-    );
+    ) {
+        Ok(payload) => payload,
+        Err(err) => {
+            error!(error = %err, "Certificate refusal response serialization failed");
+            return err.into_response();
+        }
+    };
     let signed_msg = match peer
         .sign_certificate_refusal(refusal, response_payload)
         .await
@@ -1457,8 +1680,12 @@ where
         Ok(message) => message,
         Err(error) => {
             if fallback_unsigned_on_state_change {
-                warn!("Certificate refusal state changed while waiting; returning unsigned timeout: {error}");
-                return AuthMiddlewareError::CertificateTimeout.into_response();
+                warn!(
+                    error = %error,
+                    status = %parts.status,
+                    "Certificate refusal state changed while waiting; returning unsigned refusal response"
+                );
+                return Response::from_parts(parts, Body::from(body_bytes));
             }
             error!("Certificate refusal signing failed: {error}");
             return AuthMiddlewareError::ResponseSigningFailed(
@@ -1467,40 +1694,33 @@ where
             .into_response();
         }
     };
-    build_general_signed_response(
-        status,
-        &response_headers,
-        body_bytes,
-        &signed_msg,
-        request_headers,
-    )
+    build_general_signed_response(parts, body_bytes, &signed_msg, request_headers)
 }
 
 async fn sign_general_http_response<W>(
-    status: StatusCode,
-    response_headers: &HeaderMap,
-    body_bytes: Vec<u8>,
+    parts: axum::http::response::Parts,
+    body_bytes: Bytes,
     peer: &Peer<W>,
-    request_headers: &AuthHeaders,
+    request_headers: &ValidatedAuthHeaders,
 ) -> Response<Body>
 where
     W: WalletInterface + 'static,
 {
-    let Ok(request_nonce_bytes) = BASE64.decode(&request_headers.request_id) else {
-        return AuthMiddlewareError::ResponseSigningFailed(
-            "Invalid request identifier for response signing".to_string(),
-        )
-        .into_response();
-    };
-    let response_payload = crate::payload::serialize_from_http_response(
-        &request_nonce_bytes,
-        status,
-        response_headers,
+    let response_payload = match try_serialize_from_http_response(
+        &request_headers.request_id_bytes,
+        parts.status,
+        &parts.headers,
         &body_bytes,
-    );
+    ) {
+        Ok(payload) => payload,
+        Err(err) => {
+            error!(error = %err, "Response header validation failed before signing");
+            return err.into_response();
+        }
+    };
 
     let signed_msg = match peer
-        .create_general_message(&request_headers.your_nonce, response_payload)
+        .create_general_message(&request_headers.headers.your_nonce, response_payload)
         .await
     {
         Ok(msg) => msg,
@@ -1518,30 +1738,23 @@ where
         signed_msg.identity_key
     );
 
-    build_general_signed_response(
-        status,
-        response_headers,
-        body_bytes,
-        &signed_msg,
-        request_headers,
-    )
+    build_general_signed_response(parts, body_bytes, &signed_msg, request_headers)
 }
 
 async fn handle_response_signing<W>(
     service_resp: Response<Body>,
-    peer: Arc<Peer<W>>,
-    request_headers: &AuthHeaders,
+    peer: &Peer<W>,
+    request_headers: &ValidatedAuthHeaders,
     limits: &MiddlewareLimits,
 ) -> Response<Body>
 where
     W: WalletInterface + 'static,
 {
-    let status = service_resp.status();
-    let response_headers = service_resp.headers().clone();
+    let (parts, body) = service_resp.into_parts();
 
     let (body_bytes, _budget_reservation) = match read_bounded_body(
-        &response_headers,
-        service_resp.into_body(),
+        &parts.headers,
+        body,
         limits.max_response_bytes,
         limits.body_read_timeout,
         &limits.buffer_budget,
@@ -1554,21 +1767,14 @@ where
             // Parity with TS auth-express-middleware: emit a BRC-104 signed
             // 413 ERR_RESPONSE_TOO_LARGE response so the authenticated client
             // can verify the error originated from the peer.
-            let err_resp = AuthMiddlewareError::ResponseTooLarge.into_response();
-            let err_status = err_resp.status();
-            let err_headers = err_resp.headers().clone();
-            let err_body = match err_resp.into_body().collect().await {
-                Ok(c) => c.to_bytes().to_vec(),
+            let (err_parts, err_body) = AuthMiddlewareError::ResponseTooLarge
+                .into_response()
+                .into_parts();
+            let err_bytes = match err_body.collect().await {
+                Ok(c) => c.to_bytes(),
                 Err(_) => return AuthMiddlewareError::ResponseTooLarge.into_response(),
             };
-            return sign_general_http_response(
-                err_status,
-                &err_headers,
-                err_body,
-                &peer,
-                request_headers,
-            )
-            .await;
+            return sign_general_http_response(err_parts, err_bytes, peer, request_headers).await;
         }
         Err(err) => {
             error!(error = %err, "Failed to buffer response body for signing");
@@ -1576,14 +1782,7 @@ where
         }
     };
 
-    sign_general_http_response(
-        status,
-        &response_headers,
-        body_bytes.to_vec(),
-        &peer,
-        request_headers,
-    )
-    .await
+    sign_general_http_response(parts, body_bytes, peer, request_headers).await
 }
 
 #[cfg(test)]
@@ -1808,7 +2007,7 @@ mod tests {
         let layer = AuthLayer::from_config(config, peer, transport)
             .await
             .expect("from_config");
-        assert!(layer.certificate_gate.is_none());
+        assert!(layer.certificate_gate_ref().is_none());
     }
 
     #[tokio::test]
@@ -1935,7 +2134,7 @@ mod tests {
             .await
             .expect("gated layer");
         let sealed = peer.certificate_admission_configuration();
-        assert_eq!(sealed, layer.certificate_admission);
+        assert_eq!(sealed, layer.state.certificate_admission);
         assert!(peer
             .try_set_certificate_authorizer(Arc::new(|_| {
                 Box::pin(async { bsv::auth::CertificateAuthorizationDecision::Accept })
@@ -1961,7 +2160,7 @@ mod tests {
             .await
             .expect("gated layer");
         let sealed = peer.certificate_admission_configuration();
-        assert_eq!(sealed, layer.certificate_admission);
+        assert_eq!(sealed, layer.state.certificate_admission);
         assert!(peer
             .try_set_certificates_to_request(RequestedCertificateSet {
                 certifiers: vec!["03ffeeddcc".to_string()],
@@ -1995,7 +2194,7 @@ mod tests {
         let layer = AuthLayer::from_config(config, peer, transport)
             .await
             .expect("from_config");
-        assert!(layer.certificate_gate.is_some());
+        assert!(layer.certificate_gate_ref().is_some());
     }
 
     #[tokio::test]
@@ -2017,7 +2216,7 @@ mod tests {
         let layer = AuthLayer::from_config(config, peer, transport)
             .await
             .expect("irrelevant observer ownership must not disable certificate admission");
-        assert!(layer.certificate_gate.is_some());
+        assert!(layer.certificate_gate_ref().is_some());
     }
 
     #[tokio::test]
@@ -2040,7 +2239,7 @@ mod tests {
         let layer = AuthLayer::from_config(config, peer, transport)
             .await
             .expect("from_config");
-        assert!(layer.certificate_gate.is_none());
+        assert!(layer.certificate_gate_ref().is_none());
     }
 
     #[tokio::test]

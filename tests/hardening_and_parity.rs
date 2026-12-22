@@ -1376,3 +1376,730 @@ async fn standalone_constructor_uses_session_manager_and_actix_alias_compiles() 
     let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     assert_eq!(std::str::from_utf8(&body).unwrap(), client_id);
 }
+
+// ---------------------------------------------------------------------------
+// 10. Pass-2 F-01: Streaming incremental BufferBudget, slowloris immunity,
+//     chunked cap, concurrent body-reader cap, and Connection: close
+// ---------------------------------------------------------------------------
+
+fn channel_body(rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>) -> Body {
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Body::from_stream(stream)
+}
+
+#[tokio::test]
+async fn streaming_buffer_budget_slowloris_immunity_chunked_cap_reader_cap_and_connection_close() {
+    // 1. Slowloris immunity: two stalled connections declaring Content-Length: 1024
+    //    (sending 0 bytes) must NOT starve a 1024-byte global BufferBudget for an
+    //    honest request with a 512-byte body.
+    {
+        let server_wallet = MockWallet::new(PrivateKey::from_random().unwrap());
+        let layer = AuthLayer::from_config_standalone(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(server_wallet)
+                .max_request_bytes(1024)
+                .max_handshake_bytes(1024)
+                .max_response_bytes(1024)
+                .max_total_buffered_bytes(1024)
+                .max_concurrent_body_reads(4)
+                .body_read_timeout(Duration::from_millis(500))
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let app = Router::new()
+            .route("/echo", post(|body: axum::body::Bytes| async move { body }))
+            .layer(layer);
+
+        let client_key = PrivateKey::from_random().unwrap();
+        let client_id = client_key.to_public_key().to_der_hex();
+        let client_wallet = ProtoWallet::new(client_key);
+        let c_nonce = BASE64.encode([0xa1u8; 32]);
+        let (server_key, s_nonce) = handshake(&app, &client_id, &c_nonce).await;
+
+        // Spawn two stalled handshake requests declaring Content-Length: 1024 but sending 0 bytes.
+        let (tx1, rx1) = tokio::sync::mpsc::channel(1);
+        let (tx2, rx2) = tokio::sync::mpsc::channel(1);
+        let app1 = app.clone();
+        let stalled1 = tokio::spawn(async move {
+            app1.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/.well-known/auth")
+                    .header("content-type", "application/json")
+                    .header("content-length", "1024")
+                    .body(channel_body(rx1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        let app2 = app.clone();
+        let stalled2 = tokio::spawn(async move {
+            app2.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/.well-known/auth")
+                    .header("content-type", "application/json")
+                    .header("content-length", "1024")
+                    .body(channel_body(rx2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Honest 512-byte authenticated request MUST succeed despite 2x 1024 declared slowloris streams.
+        let payload = vec![b'Z'; 512];
+        let req = sign_request(
+            &client_wallet,
+            &server_key,
+            &client_id,
+            &c_nonce,
+            &s_nonce,
+            &[0xa2u8; 32],
+            "POST",
+            "/echo",
+            "",
+            &[("content-type", "application/octet-stream")],
+            &payload,
+        )
+        .await;
+        let honest_resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(honest_resp.status(), StatusCode::OK);
+        let echoed = to_bytes(honest_resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&echoed[..], &payload[..]);
+
+        // Keep senders alive until timeout fires, verifying 408 + Connection: close.
+        let resp1 = stalled1.await.unwrap();
+        let resp2 = stalled2.await.unwrap();
+        drop((tx1, tx2));
+        assert_eq!(resp1.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(resp1.headers().get(header::CONNECTION).unwrap(), "close");
+        assert_eq!(resp2.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(resp2.headers().get(header::CONNECTION).unwrap(), "close");
+    }
+
+    // 2. Chunked/streaming bodies WITHOUT Content-Length incrementally reserve
+    //    against BufferBudget and reject with 503 + Connection: close once full.
+    {
+        let server_wallet = MockWallet::new(PrivateKey::from_random().unwrap());
+        let layer = AuthLayer::from_config_standalone(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(server_wallet)
+                .max_request_bytes(512)
+                .max_handshake_bytes(512)
+                .max_response_bytes(512)
+                .max_total_buffered_bytes(512)
+                .max_concurrent_body_reads(4)
+                .body_read_timeout(Duration::from_secs(2))
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let app = Router::new()
+            .route("/noop", post(|| async { "ok" }))
+            .layer(layer);
+
+        // Stream 1 sends 384 bytes (no Content-Length) and pauses; Stream 2 sends 256 bytes -> 640 > 512 -> 503!
+        let (tx1, rx1) = tokio::sync::mpsc::channel(4);
+        let (tx2, rx2) = tokio::sync::mpsc::channel(4);
+        tx1.send(Ok(bytes::Bytes::from(vec![b' '; 384])))
+            .await
+            .unwrap();
+
+        let app1 = app.clone();
+        let t1 = tokio::spawn(async move {
+            app1.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/.well-known/auth")
+                    .header("content-type", "application/json")
+                    .body(channel_body(rx1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        tx2.send(Ok(bytes::Bytes::from(vec![b' '; 256])))
+            .await
+            .unwrap();
+        drop(tx2);
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/.well-known/auth")
+                    .header("content-type", "application/json")
+                    .body(channel_body(rx2))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp2.headers().get(header::CONNECTION).unwrap(), "close");
+        let json2: Value =
+            serde_json::from_slice(&to_bytes(resp2.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(json2["code"], "ERR_AUTH_CAPACITY");
+
+        drop(tx1);
+        let _ = t1.await.unwrap();
+    }
+
+    // 3. max_concurrent_body_reads caps slow-body reader concurrency with 503 + Connection: close,
+    //    and oversized Content-Length fails immediately with 413 + Connection: close.
+    {
+        let server_wallet = MockWallet::new(PrivateKey::from_random().unwrap());
+        let layer = AuthLayer::from_config_standalone(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(server_wallet)
+                .max_request_bytes(256)
+                .max_handshake_bytes(256)
+                .max_response_bytes(256)
+                .max_total_buffered_bytes(1024)
+                .max_concurrent_body_reads(1)
+                .body_read_timeout(Duration::from_millis(300))
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let app = Router::new()
+            .route("/noop", post(|| async { "ok" }))
+            .layer(layer);
+
+        // Oversized Content-Length -> 413 + Connection: close immediately.
+        let resp_413 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/.well-known/auth")
+                    .header("content-type", "application/json")
+                    .header("content-length", "9999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(resp_413.headers().get(header::CONNECTION).unwrap(), "close");
+
+        // Occupy the single body-reader slot with a stalled stream -> 2nd concurrent reader gets 503 + Connection: close.
+        let (_tx1, rx1) = tokio::sync::mpsc::channel(1);
+        let app1 = app.clone();
+        let t1 = tokio::spawn(async move {
+            app1.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/.well-known/auth")
+                    .header("content-type", "application/json")
+                    .body(channel_body(rx1))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let resp_503 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/.well-known/auth")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp_503.headers().get(header::CONNECTION).unwrap(), "close");
+
+        let _ = t1.await.unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Pass-2 F-03: Mixed-case/uppercase identity_key canonicalized to lowercase
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn uppercase_identity_key_header_is_canonicalized_to_lowercase() {
+    let server_wallet = MockWallet::new(PrivateKey::from_random().unwrap());
+    let layer = AuthLayer::from_config_standalone(
+        AuthMiddlewareConfigBuilder::new()
+            .wallet(server_wallet)
+            .build()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let app = Router::new()
+        .route(
+            "/whoami",
+            get(|auth: Authenticated| async move { auth.identity_key }),
+        )
+        .layer(layer);
+
+    let client_key = PrivateKey::from_random().unwrap();
+    let client_id_lower = client_key.to_public_key().to_der_hex();
+    let client_id_upper = client_id_lower.to_ascii_uppercase();
+    assert_ne!(client_id_lower, client_id_upper);
+    let client_wallet = ProtoWallet::new(client_key);
+
+    let c_nonce = BASE64.encode([0xb1u8; 32]);
+    let (server_key, s_nonce) = handshake(&app, &client_id_lower, &c_nonce).await;
+
+    let req_id = [0xb2u8; 32];
+    let req = sign_request(
+        &client_wallet,
+        &server_key,
+        &client_id_upper,
+        &c_nonce,
+        &s_nonce,
+        &req_id,
+        "GET",
+        "/whoami",
+        "",
+        &[],
+        &[],
+    )
+    .await;
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        std::str::from_utf8(&body).unwrap(),
+        client_id_lower,
+        "Authenticated.identity_key must always be canonical lowercase hex"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 12. Pass-2 F-04: Consistent certificate rejection (waiting + post-rejection signed 403)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn certificate_rejection_handles_waiting_and_post_rejection_signed_403() {
+    let certifier_key = PrivateKey::from_random().unwrap();
+    let certifier_id = certifier_key.to_public_key().to_der_hex();
+    let certifier_wallet = ProtoWallet::new(certifier_key);
+    let cert_type_bytes = [0xcd; 32];
+    let cert_type_b64 = BASE64.encode(cert_type_bytes);
+
+    let client_key = PrivateKey::from_random().unwrap();
+    let client_pk = client_key.to_public_key();
+    let client_id = client_pk.to_der_hex();
+    let client_wallet = ProtoWallet::new(client_key);
+
+    let mut req_certs = RequestedCertificateSet::default();
+    req_certs.types.insert(cert_type_b64, Vec::new());
+    let server_wallet = MockWallet::new(PrivateKey::from_random().unwrap());
+    let layer = AuthLayer::from_config_standalone(
+        AuthMiddlewareConfigBuilder::new()
+            .wallet(server_wallet)
+            .certificates_to_request(req_certs)
+            .trusted_certifiers(vec![certifier_id])
+            .certificate_authorizer(Box::new(|_, _| {
+                Box::pin(async { CertificateAuthorizationDecision::Reject("policy denied".into()) })
+            }))
+            .certificate_wait_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let app = Router::new()
+        .route("/protected", get(|| async { "secret" }))
+        .layer(layer);
+
+    let c_nonce = BASE64.encode([0xc1u8; 32]);
+    let (server_key, s_nonce) = handshake(&app, &client_id, &c_nonce).await;
+    let server_pk = PublicKey::from_string(&server_key).unwrap();
+
+    // 1. Racing request waits on Pending and wakes on authorizer Reject -> 403 ERR_CERTIFICATE_REJECTED.
+    let req_nonce_1 = BASE64.encode([0xc2u8; 32]);
+    let cert_nonce = BASE64.encode([0xc3u8; 32]);
+    let racing_req = sign_request(
+        &client_wallet,
+        &server_key,
+        &client_id,
+        &req_nonce_1,
+        &s_nonce,
+        &[0xc4u8; 32],
+        "GET",
+        "/protected",
+        "",
+        &[],
+        &[],
+    )
+    .await;
+    let cert_msg = build_signed_cert_response(
+        &client_wallet,
+        &certifier_wallet,
+        &client_pk,
+        &server_pk,
+        cert_type_bytes,
+        &cert_nonce,
+        &s_nonce,
+    )
+    .await;
+
+    let app_for_cert = app.clone();
+    let cert_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = app_for_cert
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/.well-known/auth")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&cert_msg).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+    });
+
+    let resp1 = app.clone().oneshot(racing_req).await.unwrap();
+    cert_task.await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::FORBIDDEN);
+    let json1: Value =
+        serde_json::from_slice(&to_bytes(resp1.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(json1["code"], "ERR_CERTIFICATE_REJECTED");
+    assert_eq!(json1["description"], "policy denied");
+
+    // 2. Subsequent authenticated request on the same rejected session receives a
+    //    cryptographically SIGNED 403 ERR_CERTIFICATE_REJECTED.
+    let req_nonce_2 = BASE64.encode([0xc5u8; 32]);
+    let req_id_2 = [0xc6u8; 32];
+    let post_reject_req = sign_request(
+        &client_wallet,
+        &server_key,
+        &client_id,
+        &req_nonce_2,
+        &s_nonce,
+        &req_id_2,
+        "GET",
+        "/protected",
+        "",
+        &[],
+        &[],
+    )
+    .await;
+    let resp2 = app.oneshot(post_reject_req).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
+    let status2 = resp2.status();
+    let headers2 = resp2.headers().clone();
+    let body2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+    let json2: Value = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(json2["code"], "ERR_CERTIFICATE_REJECTED");
+    assert_eq!(json2["description"], "policy denied");
+    verify_signed_response(
+        &client_wallet,
+        &server_key,
+        &c_nonce,
+        &req_id_2,
+        status2,
+        &headers2,
+        &body2,
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// 13. Pass-2 F-05: Duplicate in-flight nonce, oversized nonce, and bad cert
+//     handshake version/identityKey pre-validation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn handshake_rejects_duplicate_nonce_oversized_nonce_and_invalid_cert_fields() {
+    let server_wallet = MockWallet::new(PrivateKey::from_random().unwrap());
+    let transport = Arc::new(AxumTransport::new());
+    let peer = Arc::new(Peer::new(server_wallet.clone(), transport.clone()));
+    let config = AuthMiddlewareConfigBuilder::new()
+        .wallet(server_wallet)
+        .build()
+        .unwrap();
+    let layer = AuthLayer::from_config(config, peer, transport.clone())
+        .await
+        .unwrap();
+    let app = Router::new()
+        .route("/echo", get(|| async { "ok" }))
+        .layer(layer);
+
+    let valid_pk = PrivateKey::from_random()
+        .unwrap()
+        .to_public_key()
+        .to_der_hex();
+
+    // 1. Duplicate in-flight initialNonce -> 400 ERR_AUTH_MALFORMED (never overwrites original waiter)
+    let dup_nonce = BASE64.encode([0xd1u8; 32]);
+    let _existing_waiter = transport
+        .try_register_pending(dup_nonce.clone())
+        .expect("register first pending waiter");
+    let dup_init = serde_json::json!({
+        "version": "0.1",
+        "messageType": "initialRequest",
+        "identityKey": valid_pk,
+        "initialNonce": dup_nonce,
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/.well-known/auth")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&dup_init).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let json: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(json["code"], "ERR_AUTH_MALFORMED");
+
+    // 2. Oversized initialNonce (> 128 decoded bytes) -> 400 ERR_AUTH_MALFORMED
+    let huge_nonce = BASE64.encode([0xd2u8; 256]);
+    let huge_init = serde_json::json!({
+        "version": "0.1",
+        "messageType": "initialRequest",
+        "identityKey": valid_pk,
+        "initialNonce": huge_nonce,
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/.well-known/auth")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&huge_init).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Invalid version & invalid identityKey on certificateRequest / certificateResponse -> 400
+    for bad_msg in [
+        serde_json::json!({
+            "version": "9.9",
+            "messageType": "certificateRequest",
+            "identityKey": valid_pk,
+            "nonce": BASE64.encode([0xd3u8; 32]),
+            "yourNonce": BASE64.encode([0xd4u8; 32]),
+        }),
+        serde_json::json!({
+            "version": "0.1",
+            "messageType": "certificateRequest",
+            "identityKey": "not-a-valid-key",
+            "nonce": BASE64.encode([0xd3u8; 32]),
+            "yourNonce": BASE64.encode([0xd4u8; 32]),
+        }),
+        serde_json::json!({
+            "version": "9.9",
+            "messageType": "certificateResponse",
+            "identityKey": valid_pk,
+            "nonce": BASE64.encode([0xd3u8; 32]),
+            "yourNonce": BASE64.encode([0xd4u8; 32]),
+            "certificates": []
+        }),
+        serde_json::json!({
+            "version": "0.1",
+            "messageType": "certificateResponse",
+            "identityKey": "not-a-valid-key",
+            "nonce": BASE64.encode([0xd3u8; 32]),
+            "yourNonce": BASE64.encode([0xd4u8; 32]),
+            "certificates": []
+        }),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/.well-known/auth")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&bad_msg).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let json: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(json["code"], "ERR_AUTH_MALFORMED");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Pass-2 F-06: Response header integrity & sanitized signing errors
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn response_signing_strips_spoofed_auth_headers_transfer_encoding_and_rejects_bad_bound_headers(
+) {
+    let server_wallet = MockWallet::new(PrivateKey::from_random().unwrap());
+    let layer = AuthLayer::from_config_standalone(
+        AuthMiddlewareConfigBuilder::new()
+            .wallet(server_wallet)
+            .build()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let app = Router::new()
+        .route(
+            "/spoof-headers",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("x-bsv-auth-identity-key", "02deadbeef")
+                    .header("x-bsv-auth-signature", "0000")
+                    .header("x-bsv-auth-custom", "attacker")
+                    .header("transfer-encoding", "chunked")
+                    .header("x-bsv-legit", "keep-me")
+                    .body(Body::from("clean"))
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/dup-bound",
+            get(|| async {
+                let mut resp = Response::new(Body::from("dup"));
+                resp.headers_mut().append(
+                    header::HeaderName::from_static("x-bsv-dup"),
+                    HeaderValue::from_static("one"),
+                );
+                resp.headers_mut().append(
+                    header::HeaderName::from_static("x-bsv-dup"),
+                    HeaderValue::from_static("two"),
+                );
+                resp
+            }),
+        )
+        .route(
+            "/non-utf8-bound",
+            get(|| async {
+                let mut resp = Response::new(Body::from("bin"));
+                resp.headers_mut().insert(
+                    header::HeaderName::from_static("x-bsv-bin"),
+                    HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+                );
+                resp
+            }),
+        )
+        .layer(layer);
+
+    let client_key = PrivateKey::from_random().unwrap();
+    let client_id = client_key.to_public_key().to_der_hex();
+    let client_wallet = ProtoWallet::new(client_key);
+    let c_nonce = BASE64.encode([0xe1u8; 32]);
+    let (server_key, s_nonce) = handshake(&app, &client_id, &c_nonce).await;
+
+    // 1. Handler-injected x-bsv-auth-* and transfer-encoding: chunked are stripped/overwritten.
+    let req_nonce_1 = BASE64.encode([0xe2u8; 32]);
+    let req_id_1 = [0xf2u8; 32];
+    let req1 = sign_request(
+        &client_wallet,
+        &server_key,
+        &client_id,
+        &req_nonce_1,
+        &s_nonce,
+        &req_id_1,
+        "GET",
+        "/spoof-headers",
+        "",
+        &[],
+        &[],
+    )
+    .await;
+    let resp1 = app.clone().oneshot(req1).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let status1 = resp1.status();
+    let headers1 = resp1.headers().clone();
+    assert_eq!(
+        headers1.get_all("x-bsv-auth-identity-key").iter().count(),
+        1
+    );
+    assert_eq!(
+        headers1.get("x-bsv-auth-identity-key").unwrap(),
+        server_key.as_str()
+    );
+    assert_eq!(headers1.get_all("x-bsv-auth-signature").iter().count(), 1);
+    assert!(headers1.get("x-bsv-auth-custom").is_none());
+    assert!(headers1.get(header::TRANSFER_ENCODING).is_none());
+    assert_eq!(headers1.get("x-bsv-legit").unwrap(), "keep-me");
+    let body1 = to_bytes(resp1.into_body(), usize::MAX).await.unwrap();
+    verify_signed_response(
+        &client_wallet,
+        &server_key,
+        &c_nonce,
+        &req_id_1,
+        status1,
+        &headers1,
+        &body1,
+    )
+    .await;
+
+    // 2. Duplicate bound response header -> 500 ERR_RESPONSE_SIGNING_FAILED with sanitized description.
+    let req_nonce_2 = BASE64.encode([0xe3u8; 32]);
+    let req2 = sign_request(
+        &client_wallet,
+        &server_key,
+        &client_id,
+        &req_nonce_2,
+        &s_nonce,
+        &[0xf3u8; 32],
+        "GET",
+        "/dup-bound",
+        "",
+        &[],
+        &[],
+    )
+    .await;
+    let resp2 = app.clone().oneshot(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let json2: Value =
+        serde_json::from_slice(&to_bytes(resp2.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(json2["code"], "ERR_RESPONSE_SIGNING_FAILED");
+    assert_eq!(json2["description"], "Failed to sign response");
+
+    // 3. Non-UTF-8 bound response header -> 500 ERR_RESPONSE_SIGNING_FAILED with sanitized description.
+    let req_nonce_3 = BASE64.encode([0xe4u8; 32]);
+    let req3 = sign_request(
+        &client_wallet,
+        &server_key,
+        &client_id,
+        &req_nonce_3,
+        &s_nonce,
+        &[0xf4u8; 32],
+        "GET",
+        "/non-utf8-bound",
+        "",
+        &[],
+        &[],
+    )
+    .await;
+    let resp3 = app.oneshot(req3).await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let json3: Value =
+        serde_json::from_slice(&to_bytes(resp3.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(json3["code"], "ERR_RESPONSE_SIGNING_FAILED");
+    assert_eq!(json3["description"], "Failed to sign response");
+}

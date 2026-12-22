@@ -3,8 +3,6 @@
 //! Provides header extraction, format validation, and `AuthMessage` construction
 //! utilities called by the middleware.
 
-use std::collections::HashSet;
-
 use axum::http::HeaderMap;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -17,11 +15,17 @@ use crate::payload::contains_unsafe_header_char;
 /// Maximum allowed length (in hex characters) for `x-bsv-auth-signature`.
 const MAX_SIGNATURE_HEX_LEN: usize = 2048;
 
-/// Minimum decoded byte length for BRC-103/104 nonces (`nonce` and `your_nonce`).
+/// Minimum decoded byte length for BRC-103/104 nonces (`initialNonce`, `nonce`, `yourNonce`).
 const MIN_NONCE_BYTES: usize = 16;
 
-/// Maximum decoded byte length for BRC-103/104 nonces (`nonce` and `your_nonce`).
+/// Maximum decoded byte length for BRC-103/104 nonces (`initialNonce`, `nonce`, `yourNonce`).
 const MAX_NONCE_BYTES: usize = 128;
+
+/// Maximum Base64 character length corresponding to [`MAX_NONCE_BYTES`] (`ceil(128 / 3) * 4`).
+const MAX_NONCE_BASE64_LEN: usize = MAX_NONCE_BYTES.div_ceil(3) * 4;
+
+/// Exact Base64 character length corresponding to [`REQUEST_ID_BYTES`] (32 bytes -> 44 chars).
+const REQUEST_ID_BASE64_LEN: usize = REQUEST_ID_BYTES.div_ceil(3) * 4;
 
 /// Required decoded byte length for BRC-104 `x-bsv-auth-request-id`.
 pub const REQUEST_ID_BYTES: usize = 32;
@@ -31,7 +35,8 @@ pub const REQUEST_ID_BYTES: usize = 32;
 pub struct AuthHeaders {
     /// Protocol version (e.g. `"0.1"`).
     pub version: String,
-    /// Compressed hex public key of the sender.
+    /// Canonical lowercase compressed hex public key of the sender (when
+    /// extracted via [`extract_auth_headers_strict`]).
     pub identity_key: String,
     /// Base64-encoded nonce created by the sender.
     pub nonce: String,
@@ -41,6 +46,15 @@ pub struct AuthHeaders {
     pub signature: String,
     /// Base64-encoded request nonce bytes.
     pub request_id: String,
+}
+
+/// Strictly validated auth headers paired with pre-decoded binary fields so
+/// the request/response hot path decodes `request_id` and `signature` once.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedAuthHeaders {
+    pub(crate) headers: AuthHeaders,
+    pub(crate) request_id_bytes: [u8; REQUEST_ID_BYTES],
+    pub(crate) signature_bytes: Vec<u8>,
 }
 
 /// Returns `true` if `value` is canonical standard Base64 (no whitespace, valid
@@ -63,18 +77,45 @@ pub fn is_canonical_base64(value: &str, expected_bytes: Option<usize>) -> bool {
     BASE64.encode(&decoded) == value
 }
 
+/// Decode a canonical 32-byte standard Base64 string into a stack array with
+/// zero heap allocation.
+#[must_use]
+pub(crate) fn decode_canonical_base64_32(value: &str) -> Option<[u8; REQUEST_ID_BYTES]> {
+    if value.len() != REQUEST_ID_BASE64_LEN {
+        return None;
+    }
+    let mut decoded = [0u8; REQUEST_ID_BYTES + 2];
+    let len = BASE64.decode_slice(value.as_bytes(), &mut decoded).ok()?;
+    if len != REQUEST_ID_BYTES {
+        return None;
+    }
+    let mut roundtrip = [0u8; REQUEST_ID_BASE64_LEN];
+    let enc_len = BASE64
+        .encode_slice(&decoded[..REQUEST_ID_BYTES], &mut roundtrip)
+        .ok()?;
+    if enc_len != REQUEST_ID_BASE64_LEN || roundtrip != value.as_bytes() {
+        return None;
+    }
+    let mut out = [0u8; REQUEST_ID_BYTES];
+    out.copy_from_slice(&decoded[..REQUEST_ID_BYTES]);
+    Some(out)
+}
+
+/// Fast syntactic check for a 33-byte compressed secp256k1 public key in
+/// 66-character hexadecimal notation (`02` or `03` prefix).
+#[must_use]
+pub(crate) fn is_valid_compressed_pubkey_hex_syntax(value: &str) -> bool {
+    value.len() == 66
+        && (value.starts_with("02") || value.starts_with("03"))
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Returns `true` if `value` is a valid 33-byte compressed secp256k1 public key
-/// in 66-character hexadecimal notation (`02` or `03` prefix).
+/// in 66-character hexadecimal notation (`02` or `03` prefix) representing a
+/// point on the secp256k1 curve.
 #[must_use]
 pub fn is_valid_compressed_pubkey_hex(value: &str) -> bool {
-    if value.len() != 66 {
-        return false;
-    }
-    let prefix_ok = value.starts_with("02") || value.starts_with("03");
-    if !prefix_ok || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return false;
-    }
-    PublicKey::from_string(value).is_ok()
+    is_valid_compressed_pubkey_hex_syntax(value) && PublicKey::from_string(value).is_ok()
 }
 
 /// Returns `true` if `value` is a non-empty, bounded, even-length hex string.
@@ -86,13 +127,26 @@ pub fn is_valid_signature_hex(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_valid_nonce_base64(value: &str) -> bool {
-    if !is_canonical_base64(value, None) {
+/// Returns `true` if `value` is canonical standard Base64 whose decoded length
+/// falls within BRC-103/104 nonce bounds (`16..=128` bytes), using stack
+/// buffers with zero heap allocation.
+#[must_use]
+pub(crate) fn is_valid_nonce_base64(value: &str) -> bool {
+    if value.is_empty() || value.len() > MAX_NONCE_BASE64_LEN || !value.len().is_multiple_of(4) {
         return false;
     }
-    BASE64
-        .decode(value)
-        .is_ok_and(|decoded| (MIN_NONCE_BYTES..=MAX_NONCE_BYTES).contains(&decoded.len()))
+    let mut decoded = [0u8; MAX_NONCE_BYTES + 2];
+    let Ok(len) = BASE64.decode_slice(value.as_bytes(), &mut decoded) else {
+        return false;
+    };
+    if !(MIN_NONCE_BYTES..=MAX_NONCE_BYTES).contains(&len) {
+        return false;
+    }
+    let mut roundtrip = [0u8; MAX_NONCE_BASE64_LEN];
+    let Ok(enc_len) = BASE64.encode_slice(&decoded[..len], &mut roundtrip) else {
+        return false;
+    };
+    enc_len == value.len() && &roundtrip[..enc_len] == value.as_bytes()
 }
 
 /// Extract all six `x-bsv-auth-*` headers from request headers.
@@ -142,15 +196,193 @@ pub fn extract_auth_headers(headers: &HeaderMap) -> Option<AuthHeaders> {
     })
 }
 
+/// Single-pass strict extraction and pre-validation of `x-bsv-auth-*` headers,
+/// returning pre-decoded `request_id_bytes` and `signature_bytes` plus
+/// canonical lowercase `identity_key`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn extract_validated_auth_headers_strict(
+    headers: &HeaderMap,
+) -> Result<Option<ValidatedAuthHeaders>, AuthMiddlewareError> {
+    const BIT_VERSION: u8 = 1 << 0;
+    const BIT_IDENTITY: u8 = 1 << 1;
+    const BIT_NONCE: u8 = 1 << 2;
+    const BIT_YOUR_NONCE: u8 = 1 << 3;
+    const BIT_SIGNATURE: u8 = 1 << 4;
+    const BIT_REQUEST_ID: u8 = 1 << 5;
+
+    let mut seen_mask: u8 = 0;
+    let mut seen_other: Vec<&str> = Vec::new();
+    let mut has_any_auth_header = false;
+
+    let mut version: Option<&str> = None;
+    let mut identity_key: Option<&str> = None;
+    let mut nonce: Option<&str> = None;
+    let mut your_nonce: Option<&str> = None;
+    let mut signature: Option<&str> = None;
+    let mut request_id: Option<&str> = None;
+
+    for (name, value) in headers {
+        // `http::HeaderName::as_str()` is guaranteed lowercase ASCII.
+        let lower = name.as_str();
+        if !lower.starts_with("x-bsv-auth") {
+            continue;
+        }
+        has_any_auth_header = true;
+
+        let val_str = value.to_str().map_err(|_| {
+            AuthMiddlewareError::MalformedRequest(format!(
+                "non-UTF-8 value for auth header: {lower}"
+            ))
+        })?;
+        if contains_unsafe_header_char(val_str) {
+            return Err(AuthMiddlewareError::MalformedRequest(format!(
+                "unsafe control character in auth header: {lower}"
+            )));
+        }
+
+        let bit = match lower {
+            "x-bsv-auth-version" => {
+                version = Some(val_str);
+                BIT_VERSION
+            }
+            "x-bsv-auth-identity-key" => {
+                identity_key = Some(val_str);
+                BIT_IDENTITY
+            }
+            "x-bsv-auth-nonce" => {
+                nonce = Some(val_str);
+                BIT_NONCE
+            }
+            "x-bsv-auth-your-nonce" => {
+                your_nonce = Some(val_str);
+                BIT_YOUR_NONCE
+            }
+            "x-bsv-auth-signature" => {
+                signature = Some(val_str);
+                BIT_SIGNATURE
+            }
+            "x-bsv-auth-request-id" => {
+                request_id = Some(val_str);
+                BIT_REQUEST_ID
+            }
+            _ => {
+                if seen_other.contains(&lower) {
+                    return Err(AuthMiddlewareError::MalformedRequest(format!(
+                        "duplicate auth header: {lower}"
+                    )));
+                }
+                seen_other.push(lower);
+                0
+            }
+        };
+
+        if bit != 0 {
+            if seen_mask & bit != 0 {
+                return Err(AuthMiddlewareError::MalformedRequest(format!(
+                    "duplicate auth header: {lower}"
+                )));
+            }
+            seen_mask |= bit;
+        }
+    }
+
+    if !has_any_auth_header {
+        return Ok(None);
+    }
+
+    let version = version.ok_or_else(|| {
+        AuthMiddlewareError::MalformedRequest(
+            "missing required auth header: x-bsv-auth-version".to_string(),
+        )
+    })?;
+    let identity_key = identity_key.ok_or_else(|| {
+        AuthMiddlewareError::MalformedRequest(
+            "missing required auth header: x-bsv-auth-identity-key".to_string(),
+        )
+    })?;
+    let nonce = nonce.ok_or_else(|| {
+        AuthMiddlewareError::MalformedRequest(
+            "missing required auth header: x-bsv-auth-nonce".to_string(),
+        )
+    })?;
+    let your_nonce = your_nonce.ok_or_else(|| {
+        AuthMiddlewareError::MalformedRequest(
+            "missing required auth header: x-bsv-auth-your-nonce".to_string(),
+        )
+    })?;
+    let signature = signature.ok_or_else(|| {
+        AuthMiddlewareError::MalformedRequest(
+            "missing required auth header: x-bsv-auth-signature".to_string(),
+        )
+    })?;
+    let request_id = request_id.ok_or_else(|| {
+        AuthMiddlewareError::MalformedRequest(
+            "missing required auth header: x-bsv-auth-request-id".to_string(),
+        )
+    })?;
+
+    if version != "0.1" {
+        return Err(AuthMiddlewareError::MalformedRequest(format!(
+            "unsupported x-bsv-auth-version: {version}"
+        )));
+    }
+    if !is_valid_compressed_pubkey_hex_syntax(identity_key) {
+        return Err(AuthMiddlewareError::MalformedRequest(
+            "invalid x-bsv-auth-identity-key: expected 66-char compressed secp256k1 hex"
+                .to_string(),
+        ));
+    }
+    let request_id_bytes = decode_canonical_base64_32(request_id).ok_or_else(|| {
+        AuthMiddlewareError::MalformedRequest(
+            "invalid x-bsv-auth-request-id: expected canonical 32-byte base64".to_string(),
+        )
+    })?;
+    if !is_valid_nonce_base64(nonce) {
+        return Err(AuthMiddlewareError::MalformedRequest(
+            "invalid x-bsv-auth-nonce: expected canonical base64".to_string(),
+        ));
+    }
+    if !is_valid_nonce_base64(your_nonce) {
+        return Err(AuthMiddlewareError::MalformedRequest(
+            "invalid x-bsv-auth-your-nonce: expected canonical base64".to_string(),
+        ));
+    }
+    if !is_valid_signature_hex(signature) {
+        return Err(AuthMiddlewareError::MalformedRequest(
+            "invalid x-bsv-auth-signature: expected bounded even-length hex".to_string(),
+        ));
+    }
+    let signature_bytes = hex::decode(signature).map_err(|_| {
+        AuthMiddlewareError::MalformedRequest(
+            "invalid x-bsv-auth-signature: failed to decode hex".to_string(),
+        )
+    })?;
+
+    Ok(Some(ValidatedAuthHeaders {
+        headers: AuthHeaders {
+            version: version.to_string(),
+            // Canonicalize identity_key to lowercase ASCII hex to prevent case-aliasing.
+            identity_key: identity_key.to_ascii_lowercase(),
+            nonce: nonce.to_string(),
+            your_nonce: your_nonce.to_string(),
+            signature: signature.to_string(),
+            request_id: request_id.to_string(),
+        },
+        request_id_bytes,
+        signature_bytes,
+    }))
+}
+
 /// Strictly extract and pre-validate BRC-104 `x-bsv-auth-*` headers before
 /// reading the request body.
 ///
 /// - Returns `Ok(None)` **only** when zero `x-bsv-auth-*` headers are present.
 /// - If any `x-bsv-auth-*` header is present, requires all six headers with no
 ///   duplicates, valid UTF-8 without control characters, protocol version
-///   `"0.1"`, valid compressed secp256k1 `identity_key`, canonical 32-byte
-///   Base64 `request_id`, canonical Base64 `nonce` and `your_nonce`, and
-///   bounded even-length hex `signature`.
+///   `"0.1"`, 66-char compressed secp256k1 hex `identity_key` (canonicalized to
+///   lowercase ASCII), canonical 32-byte Base64 `request_id`, canonical Base64
+///   `nonce` and `your_nonce` (`16..=128` decoded bytes), and bounded
+///   even-length hex `signature`.
 ///
 /// # Errors
 /// Returns [`AuthMiddlewareError::MalformedRequest`] (`400 ERR_AUTH_MALFORMED`)
@@ -159,92 +391,7 @@ pub fn extract_auth_headers(headers: &HeaderMap) -> Option<AuthHeaders> {
 pub fn extract_auth_headers_strict(
     headers: &HeaderMap,
 ) -> Result<Option<AuthHeaders>, AuthMiddlewareError> {
-    let mut seen_auth_headers: HashSet<String> = HashSet::new();
-    let mut has_any_auth_header = false;
-
-    for (name, value) in headers {
-        let lower = name.as_str().to_ascii_lowercase();
-        if lower.starts_with("x-bsv-auth") {
-            has_any_auth_header = true;
-            if !seen_auth_headers.insert(lower.clone()) {
-                return Err(AuthMiddlewareError::MalformedRequest(format!(
-                    "duplicate auth header: {lower}"
-                )));
-            }
-            let val_str = value.to_str().map_err(|_| {
-                AuthMiddlewareError::MalformedRequest(format!(
-                    "non-UTF-8 value for auth header: {lower}"
-                ))
-            })?;
-            if contains_unsafe_header_char(val_str) {
-                return Err(AuthMiddlewareError::MalformedRequest(format!(
-                    "unsafe control character in auth header: {lower}"
-                )));
-            }
-        }
-    }
-
-    if !has_any_auth_header {
-        return Ok(None);
-    }
-
-    let get_required = |name: &'static str| -> Result<String, AuthMiddlewareError> {
-        let value = headers.get(name).ok_or_else(|| {
-            AuthMiddlewareError::MalformedRequest(format!("missing required auth header: {name}"))
-        })?;
-        let text = value.to_str().map_err(|_| {
-            AuthMiddlewareError::MalformedRequest(format!("non-UTF-8 auth header: {name}"))
-        })?;
-        Ok(text.to_string())
-    };
-
-    let version = get_required("x-bsv-auth-version")?;
-    let identity_key = get_required("x-bsv-auth-identity-key")?;
-    let nonce = get_required("x-bsv-auth-nonce")?;
-    let your_nonce = get_required("x-bsv-auth-your-nonce")?;
-    let signature = get_required("x-bsv-auth-signature")?;
-    let request_id = get_required("x-bsv-auth-request-id")?;
-
-    if version != "0.1" {
-        return Err(AuthMiddlewareError::MalformedRequest(format!(
-            "unsupported x-bsv-auth-version: {version}"
-        )));
-    }
-    if !is_valid_compressed_pubkey_hex(&identity_key) {
-        return Err(AuthMiddlewareError::MalformedRequest(
-            "invalid x-bsv-auth-identity-key: expected 66-char compressed secp256k1 hex"
-                .to_string(),
-        ));
-    }
-    if !is_canonical_base64(&request_id, Some(REQUEST_ID_BYTES)) {
-        return Err(AuthMiddlewareError::MalformedRequest(
-            "invalid x-bsv-auth-request-id: expected canonical 32-byte base64".to_string(),
-        ));
-    }
-    if !is_valid_nonce_base64(&nonce) {
-        return Err(AuthMiddlewareError::MalformedRequest(
-            "invalid x-bsv-auth-nonce: expected canonical base64".to_string(),
-        ));
-    }
-    if !is_valid_nonce_base64(&your_nonce) {
-        return Err(AuthMiddlewareError::MalformedRequest(
-            "invalid x-bsv-auth-your-nonce: expected canonical base64".to_string(),
-        ));
-    }
-    if !is_valid_signature_hex(&signature) {
-        return Err(AuthMiddlewareError::MalformedRequest(
-            "invalid x-bsv-auth-signature: expected bounded even-length hex".to_string(),
-        ));
-    }
-
-    Ok(Some(AuthHeaders {
-        version,
-        identity_key,
-        nonce,
-        your_nonce,
-        signature,
-        request_id,
-    }))
+    extract_validated_auth_headers_strict(headers).map(|opt| opt.map(|v| v.headers))
 }
 
 /// Construct an `AuthMessage` from request details, body bytes, and extracted headers.
@@ -255,6 +402,10 @@ pub fn extract_auth_headers_strict(
 ///
 /// For fallible construction that rejects invalid Base64/hex instead of falling
 /// back to empty byte vectors, use [`try_build_auth_message`].
+#[deprecated(
+    since = "0.5.1",
+    note = "use try_build_auth_message which rejects malformed base64/hex"
+)]
 #[must_use]
 pub fn build_auth_message(
     method: &str,
@@ -292,14 +443,10 @@ pub fn try_build_auth_message(
     body_bytes: &[u8],
     auth_hdrs: &AuthHeaders,
 ) -> Result<AuthMessage, AuthMiddlewareError> {
-    if !is_canonical_base64(&auth_hdrs.request_id, Some(REQUEST_ID_BYTES)) {
-        return Err(AuthMiddlewareError::MalformedRequest(
-            "invalid request_id base64".to_string(),
-        ));
-    }
-    let request_nonce_bytes = BASE64.decode(&auth_hdrs.request_id).map_err(|_| {
-        AuthMiddlewareError::MalformedRequest("failed to decode request_id base64".to_string())
-    })?;
+    let request_nonce_bytes =
+        decode_canonical_base64_32(&auth_hdrs.request_id).ok_or_else(|| {
+            AuthMiddlewareError::MalformedRequest("invalid request_id base64".to_string())
+        })?;
     if !is_valid_signature_hex(&auth_hdrs.signature) {
         return Err(AuthMiddlewareError::MalformedRequest(
             "invalid signature hex".to_string(),
@@ -319,6 +466,53 @@ pub fn try_build_auth_message(
         &request_nonce_bytes,
         signature_bytes,
     ))
+}
+
+/// Zero-re-decode hot-path builder for general `AuthMessage` using already
+/// filtered/sorted borrowed headers and pre-decoded binary fields.
+#[must_use]
+pub(crate) fn build_general_auth_message_borrowed(
+    method: &str,
+    path: &str,
+    query: &str,
+    sorted_bound_headers: &[(&str, &str)],
+    body_bytes: &[u8],
+    validated: &ValidatedAuthHeaders,
+) -> AuthMessage {
+    let payload = crate::payload::serialize_request_payload_borrowed(
+        &validated.request_id_bytes,
+        method,
+        path,
+        query,
+        sorted_bound_headers,
+        if body_bytes.is_empty() {
+            None
+        } else {
+            Some(body_bytes)
+        },
+    );
+
+    tracing::debug!(
+        method,
+        path,
+        query,
+        body_len = body_bytes.len(),
+        payload_len = payload.len(),
+        "built BRC-104 general auth message"
+    );
+
+    AuthMessage {
+        version: validated.headers.version.clone(),
+        message_type: MessageType::General,
+        identity_key: validated.headers.identity_key.clone(),
+        nonce: Some(validated.headers.nonce.clone()),
+        your_nonce: Some(validated.headers.your_nonce.clone()),
+        initial_nonce: None,
+        certificates: None,
+        requested_certificates: None,
+        payload: Some(payload),
+        signature: Some(validated.signature_bytes.clone()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

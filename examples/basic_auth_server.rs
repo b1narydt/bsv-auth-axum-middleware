@@ -350,7 +350,7 @@ async fn main() -> std::io::Result<()> {
         .await
         .expect("failed to build auth layer");
 
-    println!("Starting BRC-31 auth server on 127.0.0.1:8080");
+    println!("Starting BRC-103/104 auth server on 127.0.0.1:8080");
 
     // Build the axum Router with routes wrapped by the auth layer.
     let app = Router::new()

@@ -27,8 +27,8 @@
 //!    re-implementing certificate crypto.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -64,6 +64,11 @@ pub const CERTIFICATE_OBSERVER_CALLBACK_TIMEOUT: Duration = Duration::from_secs(
 /// session certificate decisions (`503 ERR_AUTH_CAPACITY` once exceeded).
 pub const DEFAULT_MAX_CERTIFICATE_WAITERS: usize = 1_000;
 
+/// Minimum interval (in milliseconds) between inline `prune_sessions` sweeps
+/// during certificate admission so reconnect waves never trigger O(N x M)
+/// session-manager lock storms.
+const MIN_INLINE_PRUNE_INTERVAL_MS: u64 = 1_000;
+
 /// Drop-cancelled handle for the background session-pruner task.
 pub(crate) struct SessionPrunerGuard(tokio::task::AbortHandle);
 
@@ -84,12 +89,12 @@ pub(crate) enum SessionWaitOutcome {
     TimedOut,
 }
 
-struct ActiveWaiterGuard {
-    counter: Arc<AtomicUsize>,
+struct ActiveWaiterGuard<'a> {
+    counter: &'a AtomicUsize,
 }
 
-impl ActiveWaiterGuard {
-    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Result<Self, AuthMiddlewareError> {
+impl<'a> ActiveWaiterGuard<'a> {
+    fn try_acquire(counter: &'a AtomicUsize, limit: usize) -> Result<Self, AuthMiddlewareError> {
         let cap = limit.max(1);
         let mut current = counter.load(Ordering::Relaxed);
         loop {
@@ -102,20 +107,65 @@ impl ActiveWaiterGuard {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => {
-                    return Ok(Self {
-                        counter: Arc::clone(counter),
-                    });
-                }
+                Ok(_) => return Ok(Self { counter }),
                 Err(actual) => current = actual,
             }
         }
     }
 }
 
-impl Drop for ActiveWaiterGuard {
+impl Drop for ActiveWaiterGuard<'_> {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Per-session waiter slot tracking active concurrent waiters so the last
+/// exiting, timed-out, or cancelled waiter removes the map entry cleanly.
+struct SessionWaiterSlot {
+    notify: Notify,
+    waiters: AtomicUsize,
+}
+
+impl SessionWaiterSlot {
+    fn new() -> Self {
+        Self {
+            notify: Notify::new(),
+            waiters: AtomicUsize::new(0),
+        }
+    }
+}
+
+struct SessionWaiterSlotGuard<'a> {
+    session_waiters: &'a DashMap<String, Arc<SessionWaiterSlot>>,
+    session_nonce: &'a str,
+    slot: Arc<SessionWaiterSlot>,
+}
+
+impl Drop for SessionWaiterSlotGuard<'_> {
+    fn drop(&mut self) {
+        let slot = &self.slot;
+        // Decrement and remove atomically under the DashMap shard write lock so
+        // no concurrent waiter can join the slot while it is being removed.
+        let _ = self
+            .session_waiters
+            .remove_if(self.session_nonce, |_, current| {
+                if Arc::ptr_eq(current, slot) {
+                    current.waiters.fetch_sub(1, Ordering::AcqRel) == 1
+                } else {
+                    false
+                }
+            });
+    }
+}
+
+struct PruneInFlightGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl Drop for PruneInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
     }
 }
 
@@ -232,26 +282,53 @@ pub async fn validate_certificate(
 // CertificateGate
 // ---------------------------------------------------------------------------
 
+struct CertificateGateInner {
+    pending: DashMap<String, PendingObservation>,
+    validated: DashMap<String, ValidatedObservation>,
+    observation_limits: ObservationLimits,
+    observation_mutation: std::sync::Mutex<()>,
+    // Identity-only maps above are legacy observation APIs, never HTTP authority.
+    sessions: DashMap<String, Arc<SessionCertificates>>,
+    session_waiters: DashMap<String, Arc<SessionWaiterSlot>>,
+    session_rejections: DashMap<String, String>,
+    active_waiters: AtomicUsize,
+    policy: Option<Arc<CertificateValidationPolicy>>,
+    admission: tokio::sync::Mutex<()>,
+    next_provisional_owner: AtomicU64,
+    created_at: Instant,
+    last_prune_ms: AtomicU64,
+    prune_in_flight: AtomicBool,
+}
+
 /// Session-bound certificate authority plus legacy identity observation APIs.
 ///
 /// HTTP authorization reads only `sessions`, populated by synchronous proof
 /// dispatch against the exact active local BRC session. Its first validated
 /// batch is immutable. `pending`/`validated` retain the public identity APIs
 /// for compatibility; those maps and listener callbacks cannot authorize HTTP.
+///
+/// Cloning is a single atomic reference-count increment (`Arc::clone`).
 #[derive(Clone)]
 pub struct CertificateGate {
-    pending: Arc<DashMap<String, PendingObservation>>,
-    validated: Arc<DashMap<String, ValidatedObservation>>,
-    observation_limits: ObservationLimits,
-    observation_mutation: Arc<std::sync::Mutex<()>>,
-    // Identity-only maps above are legacy observation APIs, never HTTP authority.
-    sessions: Arc<DashMap<String, Arc<SessionCertificates>>>,
-    session_waiters: Arc<DashMap<String, Arc<Notify>>>,
-    session_rejections: Arc<DashMap<String, String>>,
-    active_waiters: Arc<AtomicUsize>,
-    policy: Option<Arc<CertificateValidationPolicy>>,
-    admission: Arc<tokio::sync::Mutex<()>>,
-    next_provisional_owner: Arc<AtomicU64>,
+    inner: Arc<CertificateGateInner>,
+}
+
+impl std::fmt::Debug for CertificateGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertificateGate")
+            .field("sessions_len", &self.inner.sessions.len())
+            .field("session_waiters_len", &self.inner.session_waiters.len())
+            .field(
+                "session_rejections_len",
+                &self.inner.session_rejections.len(),
+            )
+            .field(
+                "active_waiters",
+                &self.inner.active_waiters.load(Ordering::Relaxed),
+            )
+            .field("policy_engaged", &self.inner.policy.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -274,9 +351,33 @@ struct ObservationLimits {
 
 struct SessionCertificates {
     identity_key: String,
+    /// Lock-free immutable fast path populated atomically on commit.
+    committed: OnceLock<Arc<[VerifiableCertificate]>>,
     // Short synchronous critical sections let a dropped SDK commit callback
     // roll back its exact provisional owner without spawning fallible cleanup.
     batch: std::sync::Mutex<Option<SessionCertificateBatch>>,
+}
+
+impl SessionCertificates {
+    fn new_empty(identity_key: &str) -> Self {
+        Self {
+            identity_key: identity_key.to_ascii_lowercase(),
+            committed: OnceLock::new(),
+            batch: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_committed(identity_key: &str, certificates: Vec<VerifiableCertificate>) -> Self {
+        let arc: Arc<[VerifiableCertificate]> = Arc::from(certificates);
+        let committed = OnceLock::new();
+        let _ = committed.set(arc);
+        Self {
+            identity_key: identity_key.to_ascii_lowercase(),
+            committed,
+            batch: std::sync::Mutex::new(Some(SessionCertificateBatch::Committed)),
+        }
+    }
 }
 
 enum SessionCertificateBatch {
@@ -284,14 +385,13 @@ enum SessionCertificateBatch {
         owner: u64,
         certificates: Vec<VerifiableCertificate>,
     },
-    Committed(Vec<VerifiableCertificate>),
+    Committed,
 }
 
 struct ProvisionalSessionBatch {
     record: Arc<SessionCertificates>,
     session_nonce: String,
-    session_waiters: Arc<DashMap<String, Arc<Notify>>>,
-    session_rejections: Arc<DashMap<String, String>>,
+    gate: Arc<CertificateGateInner>,
     owner: u64,
     armed: bool,
 }
@@ -310,12 +410,14 @@ impl ProvisionalSessionBatch {
                 owner,
                 certificates,
             }) if owner == self.owner => {
-                *batch = Some(SessionCertificateBatch::Committed(certificates));
+                let committed: Arc<[VerifiableCertificate]> = Arc::from(certificates);
+                let _ = self.record.committed.set(committed);
+                *batch = Some(SessionCertificateBatch::Committed);
                 self.armed = false;
                 drop(batch);
-                self.session_rejections.remove(&self.session_nonce);
-                if let Some((_, notify)) = self.session_waiters.remove(&self.session_nonce) {
-                    notify.notify_waiters();
+                self.gate.session_rejections.remove(&self.session_nonce);
+                if let Some((_, slot)) = self.gate.session_waiters.remove(&self.session_nonce) {
+                    slot.notify.notify_waiters();
                 }
                 Ok(())
             }
@@ -352,86 +454,115 @@ impl Drop for ProvisionalSessionBatch {
 }
 
 impl CertificateGate {
-    /// Create a new certificate gate with empty maps.
-    #[must_use]
-    pub fn new() -> Self {
+    fn new_inner(
+        observation_limits: ObservationLimits,
+        policy: Option<Arc<CertificateValidationPolicy>>,
+    ) -> Self {
         Self {
-            pending: Arc::new(DashMap::new()),
-            validated: Arc::new(DashMap::new()),
-            observation_limits: ObservationLimits {
-                capacity: OBSERVATION_IDENTITY_CAPACITY,
-                ttl: OBSERVATION_IDENTITY_TTL,
-            },
-            observation_mutation: Arc::new(std::sync::Mutex::new(())),
-            sessions: Arc::new(DashMap::new()),
-            session_waiters: Arc::new(DashMap::new()),
-            session_rejections: Arc::new(DashMap::new()),
-            active_waiters: Arc::new(AtomicUsize::new(0)),
-            policy: None,
-            admission: Arc::new(tokio::sync::Mutex::new(())),
-            next_provisional_owner: Arc::new(AtomicU64::new(1)),
+            inner: Arc::new(CertificateGateInner {
+                pending: DashMap::new(),
+                validated: DashMap::new(),
+                observation_limits,
+                observation_mutation: std::sync::Mutex::new(()),
+                sessions: DashMap::new(),
+                session_waiters: DashMap::new(),
+                session_rejections: DashMap::new(),
+                active_waiters: AtomicUsize::new(0),
+                policy,
+                admission: tokio::sync::Mutex::new(()),
+                next_provisional_owner: AtomicU64::new(1),
+                created_at: Instant::now(),
+                last_prune_ms: AtomicU64::new(0),
+                prune_in_flight: AtomicBool::new(false),
+            }),
         }
     }
 
+    /// Create a new certificate gate with empty maps.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::new_inner(
+            ObservationLimits {
+                capacity: OBSERVATION_IDENTITY_CAPACITY,
+                ttl: OBSERVATION_IDENTITY_TTL,
+            },
+            None,
+        )
+    }
+
     #[cfg(test)]
-    fn with_observation_limits(mut self, capacity: usize, ttl: Duration) -> Self {
-        self.observation_limits = ObservationLimits {
-            capacity: capacity.max(1),
-            ttl,
-        };
-        self
+    fn with_observation_limits(self, capacity: usize, ttl: Duration) -> Self {
+        Self::new_inner(
+            ObservationLimits {
+                capacity: capacity.max(1),
+                ttl,
+            },
+            self.inner.policy.clone(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_waiters_len(&self) -> usize {
+        self.inner.session_waiters.len()
     }
 
     fn prune_observations_locked(&self, now: Instant) {
-        let ttl = self.observation_limits.ttl;
+        let ttl = self.inner.observation_limits.ttl;
         let expired_pending: Vec<_> = self
+            .inner
             .pending
             .iter()
             .filter(|entry| now.saturating_duration_since(entry.touched_at) >= ttl)
             .map(|entry| entry.key().clone())
             .collect();
         for key in expired_pending {
-            if let Some((_, pending)) = self.pending.remove(&key) {
+            if let Some((_, pending)) = self.inner.pending.remove(&key) {
                 pending.notify.notify_waiters();
             }
         }
-        self.validated
+        self.inner
+            .validated
             .retain(|_, entry| now.saturating_duration_since(entry.touched_at) < ttl);
     }
 
     fn evict_oldest_pending_locked(&self) {
-        if self.pending.len() < self.observation_limits.capacity {
+        if self.inner.pending.len() < self.inner.observation_limits.capacity {
             return;
         }
         let oldest = self
+            .inner
             .pending
             .iter()
             .min_by_key(|entry| entry.touched_at)
             .map(|entry| entry.key().clone());
         if let Some(key) = oldest {
-            if let Some((_, pending)) = self.pending.remove(&key) {
+            if let Some((_, pending)) = self.inner.pending.remove(&key) {
                 pending.notify.notify_waiters();
             }
         }
     }
 
     fn evict_oldest_validated_locked(&self) {
-        if self.validated.len() < self.observation_limits.capacity {
+        if self.inner.validated.len() < self.inner.observation_limits.capacity {
             return;
         }
         let oldest = self
+            .inner
             .validated
             .iter()
             .min_by_key(|entry| entry.touched_at)
             .map(|entry| entry.key().clone());
         if let Some(key) = oldest {
-            self.validated.remove(&key);
+            self.inner.validated.remove(&key);
         }
     }
 
-    pub(crate) fn with_policy(mut self, policy: Arc<CertificateValidationPolicy>) -> Self {
-        self.policy = Some(policy);
-        self
+    pub(crate) fn with_policy(self, policy: Arc<CertificateValidationPolicy>) -> Self {
+        Self::new_inner(self.inner.observation_limits, Some(policy))
+    }
+
+    fn elapsed_ms_since_creation(&self) -> u64 {
+        u64::try_from(self.inner.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     // Snapshot keys before awaiting SDK liveness; never hold a DashMap guard
@@ -443,33 +574,57 @@ impl CertificateGate {
         Fut: std::future::Future<Output = Option<String>>,
     {
         let entries: Vec<_> = self
+            .inner
             .sessions
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().clone()))
             .collect();
         for (nonce, record) in entries {
-            if active_identity(nonce.clone()).await.as_deref() != Some(record.identity_key.as_str())
-            {
-                self.sessions
+            let still_matches = active_identity(nonce.clone())
+                .await
+                .is_some_and(|id| id.eq_ignore_ascii_case(&record.identity_key));
+            if !still_matches {
+                self.inner
+                    .sessions
                     .remove_if(&nonce, |_, current| Arc::ptr_eq(current, &record));
-                self.session_rejections.remove(&nonce);
-                if let Some((_, notify)) = self.session_waiters.remove(&nonce) {
-                    notify.notify_waiters();
+                self.inner.session_rejections.remove(&nonce);
+                if let Some((_, slot)) = self.inner.session_waiters.remove(&nonce) {
+                    slot.notify.notify_waiters();
                 }
             }
         }
-        // Also prune orphaned rejection entries whose session is no longer active.
+        // Prune orphaned rejection entries whose session is no longer active.
         let rejected_keys: Vec<String> = self
+            .inner
             .session_rejections
             .iter()
             .map(|entry| entry.key().clone())
             .collect();
         for nonce in rejected_keys {
             if active_identity(nonce.clone()).await.is_none() {
-                self.session_rejections.remove(&nonce);
-                if let Some((_, notify)) = self.session_waiters.remove(&nonce) {
-                    notify.notify_waiters();
+                self.inner.session_rejections.remove(&nonce);
+                if let Some((_, slot)) = self.inner.session_waiters.remove(&nonce) {
+                    slot.notify.notify_waiters();
                 }
+            }
+        }
+        // Sweep orphaned waiter entries whose session is no longer active so
+        // stale sessions can never retain waiter map entries.
+        let waiter_entries: Vec<_> = self
+            .inner
+            .session_waiters
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        for (nonce, slot) in waiter_entries {
+            if active_identity(nonce.clone()).await.is_none()
+                && self
+                    .inner
+                    .session_waiters
+                    .remove_if(&nonce, |_, current| Arc::ptr_eq(current, &slot))
+                    .is_some()
+            {
+                slot.notify.notify_waiters();
             }
         }
     }
@@ -478,10 +633,37 @@ impl CertificateGate {
     where
         W: bsv::wallet::interfaces::WalletInterface + Clone + 'static,
     {
+        if self
+            .inner
+            .prune_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let _guard = PruneInFlightGuard {
+            flag: &self.inner.prune_in_flight,
+        };
+        let now_ms = self.elapsed_ms_since_creation().max(1);
+        self.inner.last_prune_ms.store(now_ms, Ordering::Release);
         self.prune_sessions_using(
             |nonce| async move { peer.session_peer_identity_for(&nonce).await },
         )
         .await;
+    }
+
+    /// Rate-limited inline prune used during certificate admission so concurrent
+    /// reconnect waves never amplify into O(N x M) session-manager lock storms.
+    async fn maybe_prune_sessions<W>(&self, peer: &bsv::auth::peer::Peer<W>)
+    where
+        W: bsv::wallet::interfaces::WalletInterface + Clone + 'static,
+    {
+        let now_ms = self.elapsed_ms_since_creation().max(1);
+        let last = self.inner.last_prune_ms.load(Ordering::Acquire);
+        if last != 0 && now_ms.saturating_sub(last) < MIN_INLINE_PRUNE_INTERVAL_MS {
+            return;
+        }
+        self.prune_sessions(peer).await;
     }
 
     pub(crate) fn start_session_pruner<W>(
@@ -509,10 +691,11 @@ impl CertificateGate {
     /// Record a terminal authorizer rejection for a session and wake any
     /// racing general requests waiting on its certificate decision.
     pub(crate) fn record_session_rejection(&self, session_nonce: &str, reason: String) {
-        self.session_rejections
+        self.inner
+            .session_rejections
             .insert(session_nonce.to_string(), reason);
-        if let Some((_, notify)) = self.session_waiters.remove(session_nonce) {
-            notify.notify_waiters();
+        if let Some((_, slot)) = self.inner.session_waiters.remove(session_nonce) {
+            slot.notify.notify_waiters();
         }
     }
 
@@ -522,6 +705,10 @@ impl CertificateGate {
     /// Enforces a global cap of `max_waiters` concurrent waiting requests,
     /// returning [`AuthMiddlewareError::CapacityExceeded`] (`503
     /// ERR_AUTH_CAPACITY`) when saturated.
+    ///
+    /// Uses `Notified::enable()` before state checks to prevent Tokio
+    /// `Notify::notify_waiters()` lost wakeups and an RAII slot guard to
+    /// guarantee zero `session_waiters` leaks on timeout or cancellation.
     pub(crate) async fn wait_for_session_decision(
         &self,
         session_nonce: &str,
@@ -529,39 +716,45 @@ impl CertificateGate {
         timeout: Duration,
         max_waiters: usize,
     ) -> Result<SessionWaitOutcome, AuthMiddlewareError> {
-        let _waiter_guard = ActiveWaiterGuard::try_acquire(&self.active_waiters, max_waiters)?;
+        let _waiter_guard =
+            ActiveWaiterGuard::try_acquire(&self.inner.active_waiters, max_waiters)?;
         let deadline = tokio::time::Instant::now() + timeout;
 
         loop {
-            let notify = self
-                .session_waiters
-                .entry(session_nonce.to_string())
-                .or_insert_with(|| Arc::new(Notify::new()))
-                .clone();
-            let notified = notify.notified();
+            let slot = {
+                let entry = self
+                    .inner
+                    .session_waiters
+                    .entry(session_nonce.to_string())
+                    .or_insert_with(|| Arc::new(SessionWaiterSlot::new()));
+                entry.waiters.fetch_add(1, Ordering::AcqRel);
+                Arc::clone(entry.value())
+            };
+            let _slot_guard = SessionWaiterSlotGuard {
+                session_waiters: &self.inner.session_waiters,
+                session_nonce,
+                slot: Arc::clone(&slot),
+            };
 
-            // Re-check terminal states AFTER registering interest to prevent lost wakeups.
-            if self
-                .validated_for_session(session_nonce, identity_key)
-                .await
-                .is_some()
-            {
+            let notified = slot.notify.notified();
+            tokio::pin!(notified);
+            // Register in Tokio's Notify waiter list BEFORE checking terminal
+            // states so a concurrent `notify_waiters()` can never be lost.
+            notified.as_mut().enable();
+
+            if self.is_committed_for_session(session_nonce, identity_key) {
                 return Ok(SessionWaitOutcome::Committed);
             }
-            if let Some(reason) = self.session_rejections.get(session_nonce) {
+            if let Some(reason) = self.inner.session_rejections.get(session_nonce) {
                 return Ok(SessionWaitOutcome::Rejected(reason.clone()));
             }
 
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 // Final check right after deadline expiry.
-                if self
-                    .validated_for_session(session_nonce, identity_key)
-                    .await
-                    .is_some()
-                {
+                if self.is_committed_for_session(session_nonce, identity_key) {
                     return Ok(SessionWaitOutcome::Committed);
                 }
-                if let Some(reason) = self.session_rejections.get(session_nonce) {
+                if let Some(reason) = self.inner.session_rejections.get(session_nonce) {
                     return Ok(SessionWaitOutcome::Rejected(reason.clone()));
                 }
                 return Ok(SessionWaitOutcome::TimedOut);
@@ -569,28 +762,47 @@ impl CertificateGate {
         }
     }
 
+    /// Lock-free check whether this exact local session has a committed
+    /// certificate batch for `identity_key`.
+    #[must_use]
+    pub(crate) fn is_committed_for_session(&self, session_nonce: &str, identity_key: &str) -> bool {
+        self.inner
+            .sessions
+            .get(session_nonce)
+            .is_some_and(|session| {
+                session.identity_key.eq_ignore_ascii_case(identity_key)
+                    && session.committed.get().is_some()
+            })
+    }
+
+    /// Lock-free hot-path lookup returning the immutable committed certificate
+    /// slice `Arc<[VerifiableCertificate]>` without acquiring any `Mutex`.
+    #[must_use]
+    pub(crate) fn validated_for_session_arc(
+        &self,
+        session_nonce: &str,
+        identity_key: &str,
+    ) -> Option<Arc<[VerifiableCertificate]>> {
+        let session = self.inner.sessions.get(session_nonce)?;
+        if !session.identity_key.eq_ignore_ascii_case(identity_key) {
+            return None;
+        }
+        session.committed.get().map(Arc::clone)
+    }
+
     /// Read only the batch validated for this exact local BRC session and peer.
     /// Identity-only listener updates cannot populate or replace this record.
     /// This is a snapshot lookup; the HTTP middleware separately verifies the
     /// request signature and checks SDK session liveness before and after it.
+    #[must_use]
     #[allow(clippy::unused_async)]
     pub async fn validated_for_session(
         &self,
         session_nonce: &str,
         identity_key: &str,
     ) -> Option<Vec<VerifiableCertificate>> {
-        let session = self.sessions.get(session_nonce)?.clone();
-        if !session.identity_key.eq_ignore_ascii_case(identity_key) {
-            return None;
-        }
-        let batch = session
-            .batch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match batch.as_ref() {
-            Some(SessionCertificateBatch::Committed(certificates)) => Some(certificates.clone()),
-            Some(SessionCertificateBatch::Provisional { .. }) | None => None,
-        }
+        self.validated_for_session_arc(session_nonce, identity_key)
+            .map(|certs| certs.to_vec())
     }
 
     /// Stage the locally validated batch while the SDK's blocking authorizer
@@ -615,7 +827,7 @@ impl CertificateGate {
                     .to_string(),
             )
         };
-        let policy = self.policy.as_ref().ok_or_else(reject)?;
+        let policy = self.inner.policy.as_ref().ok_or_else(reject)?;
         // An empty batch is staged like any other: the SDK routes it here only
         // for a session that still requires certificates, and the blocking
         // authorizer has already accepted it (certificate-less admission).
@@ -649,6 +861,10 @@ impl CertificateGate {
             .session_by_identifier(&context.session_nonce)
             .await
             .ok_or_else(reject)?;
+        let active_identity_matches = peer
+            .session_peer_identity_for(&context.session_nonce)
+            .await
+            .is_some_and(|id| id.eq_ignore_ascii_case(&context.peer_identity_key));
         if session.session_nonce != context.session_nonce
             || !session.is_authenticated
             || session.certificates_validated
@@ -657,28 +873,20 @@ impl CertificateGate {
                 .peer_identity_key
                 .eq_ignore_ascii_case(&context.peer_identity_key)
             || session.requested_certificates.is_none()
-            || peer
-                .session_peer_identity_for(&context.session_nonce)
-                .await
-                .as_deref()
-                != Some(context.peer_identity_key.as_str())
+            || !active_identity_matches
         {
             return Err(reject());
         }
 
-        // Prune expired sessions OUTSIDE the global admission mutex so
-        // concurrent handshakes do not serialize behind O(N) async SDK lookups.
-        self.prune_sessions(peer).await;
-        let admission = self.admission.lock().await;
+        // Throttled inline prune OUTSIDE the global admission mutex so
+        // concurrent handshakes never serialize behind O(N x M) async SDK lookups.
+        self.maybe_prune_sessions(peer).await;
+        let admission = self.inner.admission.lock().await;
         let record = self
+            .inner
             .sessions
             .entry(context.session_nonce.clone())
-            .or_insert_with(|| {
-                Arc::new(SessionCertificates {
-                    identity_key: context.peer_identity_key.clone(),
-                    batch: std::sync::Mutex::new(None),
-                })
-            })
+            .or_insert_with(|| Arc::new(SessionCertificates::new_empty(&context.peer_identity_key)))
             .clone();
         drop(admission);
 
@@ -709,7 +917,10 @@ impl CertificateGate {
             return Err(reject());
         }
 
-        let owner = self.next_provisional_owner.fetch_add(1, Ordering::Relaxed);
+        let owner = self
+            .inner
+            .next_provisional_owner
+            .fetch_add(1, Ordering::Relaxed);
         *batch = Some(SessionCertificateBatch::Provisional {
             owner,
             certificates: context.certificates.clone(),
@@ -718,8 +929,7 @@ impl CertificateGate {
         Ok(ProvisionalSessionBatch {
             record,
             session_nonce: context.session_nonce.clone(),
-            session_waiters: Arc::clone(&self.session_waiters),
-            session_rejections: Arc::clone(&self.session_rejections),
+            gate: Arc::clone(&self.inner),
             owner,
             armed: true,
         })
@@ -801,7 +1011,11 @@ impl CertificateGate {
             .session_by_identifier(&nonce)
             .await
             .ok_or_else(reject)?;
-        if peer.session_peer_identity_for(&nonce).await.as_deref() != Some(identity.as_str())
+        let active_matches = peer
+            .session_peer_identity_for(&nonce)
+            .await
+            .is_some_and(|id| id.eq_ignore_ascii_case(&identity));
+        if !active_matches
             || after.session_nonce != nonce
             || after.peer_nonce != session.peer_nonce
             || !after.is_authenticated
@@ -809,11 +1023,7 @@ impl CertificateGate {
         {
             return Err(reject());
         }
-        if self
-            .validated_for_session(&nonce, &identity)
-            .await
-            .is_none()
-        {
+        if !self.is_committed_for_session(&nonce, &identity) {
             return Err(reject());
         }
         Ok(())
@@ -822,20 +1032,22 @@ impl CertificateGate {
     /// Register a waiter for an identity key, returning the `Notify` to await on.
     ///
     /// Multiple waiters on the same identity key share the same `Notify`.
+    #[must_use]
     pub fn register(&self, identity_key: &str) -> Arc<Notify> {
         let _mutation = self
+            .inner
             .observation_mutation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         self.prune_observations_locked(now);
-        if let Some(mut existing) = self.pending.get_mut(identity_key) {
+        if let Some(mut existing) = self.inner.pending.get_mut(identity_key) {
             existing.touched_at = now;
             return existing.notify.clone();
         }
         self.evict_oldest_pending_locked();
         let notify = Arc::new(Notify::new());
-        self.pending.insert(
+        self.inner.pending.insert(
             identity_key.to_string(),
             PendingObservation {
                 notify: notify.clone(),
@@ -852,35 +1064,38 @@ impl CertificateGate {
     /// [`validate_certificate`].
     pub fn mark_validated(&self, identity_key: &str, certs: Vec<VerifiableCertificate>) {
         let _mutation = self
+            .inner
             .observation_mutation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         self.prune_observations_locked(now);
-        if !self.validated.contains_key(identity_key) {
+        if !self.inner.validated.contains_key(identity_key) {
             self.evict_oldest_validated_locked();
         }
-        self.validated.insert(
+        self.inner.validated.insert(
             identity_key.to_string(),
             ValidatedObservation {
                 certificates: certs,
                 touched_at: now,
             },
         );
-        if let Some((_, pending)) = self.pending.remove(identity_key) {
+        if let Some((_, pending)) = self.inner.pending.remove(identity_key) {
             pending.notify.notify_waiters();
         }
     }
 
     /// Legacy identity observation, not evidence of any particular session.
+    #[must_use]
     pub fn validated_for(&self, identity_key: &str) -> Option<Vec<VerifiableCertificate>> {
         let _mutation = self
+            .inner
             .observation_mutation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         self.prune_observations_locked(now);
-        let mut entry = self.validated.get_mut(identity_key)?;
+        let mut entry = self.inner.validated.get_mut(identity_key)?;
         entry.touched_at = now;
         Some(entry.certificates.clone())
     }
@@ -892,11 +1107,12 @@ impl CertificateGate {
     /// Retained for callers that need to unblock a waiter explicitly.
     pub fn release(&self, identity_key: &str) {
         let _mutation = self
+            .inner
             .observation_mutation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.prune_observations_locked(Instant::now());
-        if let Some((_, pending)) = self.pending.remove(identity_key) {
+        if let Some((_, pending)) = self.inner.pending.remove(identity_key) {
             pending.notify.notify_waiters();
         }
     }
@@ -1101,20 +1317,16 @@ mod tests {
 
     #[test]
     fn provisional_batch_rollback_is_owner_scoped_and_retryable() {
-        let record = Arc::new(SessionCertificates {
-            identity_key: "peer".to_string(),
-            batch: std::sync::Mutex::new(Some(SessionCertificateBatch::Provisional {
-                owner: 1,
-                certificates: Vec::new(),
-            })),
+        let gate = CertificateGate::new();
+        let record = Arc::new(SessionCertificates::new_empty("peer"));
+        *record.batch.lock().unwrap() = Some(SessionCertificateBatch::Provisional {
+            owner: 1,
+            certificates: Vec::new(),
         });
-        let session_waiters = Arc::new(DashMap::new());
-        let session_rejections = Arc::new(DashMap::new());
         let cancelled = ProvisionalSessionBatch {
             record: record.clone(),
             session_nonce: "session-1".to_string(),
-            session_waiters: session_waiters.clone(),
-            session_rejections: session_rejections.clone(),
+            gate: Arc::clone(&gate.inner),
             owner: 1,
             armed: true,
         };
@@ -1130,8 +1342,7 @@ mod tests {
         drop(ProvisionalSessionBatch {
             record: record.clone(),
             session_nonce: "session-1".to_string(),
-            session_waiters: session_waiters.clone(),
-            session_rejections: session_rejections.clone(),
+            gate: Arc::clone(&gate.inner),
             owner: 1,
             armed: true,
         });
@@ -1143,8 +1354,7 @@ mod tests {
         ProvisionalSessionBatch {
             record: record.clone(),
             session_nonce: "session-1".to_string(),
-            session_waiters,
-            session_rejections,
+            gate: Arc::clone(&gate.inner),
             owner: 2,
             armed: true,
         }
@@ -1152,8 +1362,9 @@ mod tests {
         .unwrap();
         assert!(matches!(
             record.batch.lock().unwrap().as_ref(),
-            Some(SessionCertificateBatch::Committed(_))
+            Some(SessionCertificateBatch::Committed)
         ));
+        assert!(record.committed.get().is_some());
     }
 
     #[test]
@@ -1166,27 +1377,160 @@ mod tests {
     fn compatibility_identity_maps_are_capacity_bounded() {
         let gate = CertificateGate::new().with_observation_limits(2, Duration::from_secs(60));
 
-        gate.register("pending-1");
-        gate.register("pending-2");
-        gate.register("pending-3");
-        assert_eq!(gate.pending.len(), 2);
+        let _ = gate.register("pending-1");
+        let _ = gate.register("pending-2");
+        let _ = gate.register("pending-3");
+        assert_eq!(gate.inner.pending.len(), 2);
 
         gate.mark_validated("validated-1", Vec::new());
         gate.mark_validated("validated-2", Vec::new());
         gate.mark_validated("validated-3", Vec::new());
-        assert_eq!(gate.validated.len(), 2);
+        assert_eq!(gate.inner.validated.len(), 2);
     }
 
     #[test]
     fn compatibility_identity_maps_expire_by_ttl() {
         let gate = CertificateGate::new().with_observation_limits(4, Duration::from_millis(1));
-        gate.register("pending");
+        let _ = gate.register("pending");
         gate.mark_validated("validated", Vec::new());
         std::thread::sleep(Duration::from_millis(5));
 
-        gate.register("trigger-prune");
-        assert!(!gate.pending.contains_key("pending"));
+        let _ = gate.register("trigger-prune");
+        assert!(!gate.inner.pending.contains_key("pending"));
         assert!(gate.validated_for("validated").is_none());
+    }
+
+    #[tokio::test]
+    async fn session_waiters_map_is_cleaned_up_on_timeout_and_cancellation() {
+        let gate = CertificateGate::new();
+
+        // 1. Timeout path must remove the session_waiters slot once the last waiter exits.
+        for i in 0..32 {
+            let nonce = format!("timeout-session-{i}");
+            let outcome = gate
+                .wait_for_session_decision(&nonce, "02aa", Duration::from_millis(1), 64)
+                .await
+                .unwrap();
+            assert_eq!(outcome, SessionWaitOutcome::TimedOut);
+        }
+        assert_eq!(
+            gate.session_waiters_len(),
+            0,
+            "session_waiters must not leak entries after waiter timeouts"
+        );
+        assert_eq!(gate.inner.active_waiters.load(Ordering::SeqCst), 0);
+
+        // 2. Future cancellation (drop mid-await) must also release the waiter slot via RAII.
+        let gate_clone = gate.clone();
+        let waiter_task = tokio::spawn(async move {
+            let _ = gate_clone
+                .wait_for_session_decision("cancelled-session", "02aa", Duration::from_secs(30), 64)
+                .await;
+        });
+        // Give the waiter task time to register its slot and park on Notified.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(gate.session_waiters_len(), 1);
+        assert_eq!(gate.inner.active_waiters.load(Ordering::SeqCst), 1);
+
+        waiter_task.abort();
+        let _ = waiter_task.await;
+        assert_eq!(
+            gate.session_waiters_len(),
+            0,
+            "session_waiters must clean up when waiter future is dropped/cancelled"
+        );
+        assert_eq!(gate.inner.active_waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn session_waiter_concurrent_commit_and_reject_never_loses_wakeup() {
+        let gate = CertificateGate::new();
+
+        // Stress both commit (ProvisionalSessionBatch::promote) and reject
+        // (record_session_rejection) racing concurrently with waiter registration.
+        for iter in 0..300usize {
+            let nonce = format!("race-session-{iter}");
+            let identity = "02aabbccdd";
+
+            let gate_wait = gate.clone();
+            let nonce_wait = nonce.clone();
+            let waiter = tokio::spawn(async move {
+                gate_wait
+                    .wait_for_session_decision(&nonce_wait, identity, Duration::from_secs(2), 128)
+                    .await
+            });
+
+            if iter % 2 == 0 {
+                // Commit path via ProvisionalSessionBatch::promote.
+                let record = Arc::new(SessionCertificates::new_empty(identity));
+                *record.batch.lock().unwrap() = Some(SessionCertificateBatch::Provisional {
+                    owner: 1,
+                    certificates: Vec::new(),
+                });
+                gate.inner
+                    .sessions
+                    .insert(nonce.clone(), Arc::clone(&record));
+                let provisional = ProvisionalSessionBatch {
+                    record,
+                    session_nonce: nonce.clone(),
+                    gate: Arc::clone(&gate.inner),
+                    owner: 1,
+                    armed: true,
+                };
+                tokio::task::yield_now().await;
+                provisional.promote().unwrap();
+
+                let outcome = waiter.await.unwrap().unwrap();
+                assert_eq!(
+                    outcome,
+                    SessionWaitOutcome::Committed,
+                    "lost commit wakeup on iteration {iter}"
+                );
+            } else {
+                // Rejection path.
+                tokio::task::yield_now().await;
+                gate.record_session_rejection(&nonce, format!("denied-{iter}"));
+
+                let outcome = waiter.await.unwrap().unwrap();
+                assert_eq!(
+                    outcome,
+                    SessionWaitOutcome::Rejected(format!("denied-{iter}")),
+                    "lost rejection wakeup on iteration {iter}"
+                );
+            }
+        }
+
+        assert_eq!(
+            gate.session_waiters_len(),
+            0,
+            "all waiter slots must be empty after stress loop"
+        );
+        assert_eq!(gate.inner.active_waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn prune_sessions_sweeps_orphaned_session_waiters() {
+        let gate = CertificateGate::new();
+        gate.inner.session_waiters.insert(
+            "dead-session".to_string(),
+            Arc::new(SessionWaiterSlot::new()),
+        );
+        gate.inner.session_waiters.insert(
+            "live-session".to_string(),
+            Arc::new(SessionWaiterSlot::new()),
+        );
+
+        gate.prune_sessions_using(|nonce| {
+            std::future::ready(if nonce == "live-session" {
+                Some("02aa".to_string())
+            } else {
+                None
+            })
+        })
+        .await;
+
+        assert!(!gate.inner.session_waiters.contains_key("dead-session"));
+        assert!(gate.inner.session_waiters.contains_key("live-session"));
     }
 
     #[test]
@@ -1259,14 +1603,12 @@ mod tests {
                 0,
                 CAP,
             );
-            gate.sessions.insert(
+            gate.inner.sessions.insert(
                 nonce,
-                Arc::new(SessionCertificates {
-                    identity_key: identity.clone(),
-                    batch: std::sync::Mutex::new(Some(SessionCertificateBatch::Committed(vec![
-                        certs[index % 2].clone(),
-                    ]))),
-                }),
+                Arc::new(SessionCertificates::new_committed(
+                    &identity,
+                    vec![certs[index % 2].clone()],
+                )),
             );
         }
         gate.prune_sessions_using(|nonce| {
@@ -1277,7 +1619,7 @@ mod tests {
             )
         })
         .await;
-        assert_eq!(gate.sessions.len(), CAP);
+        assert_eq!(gate.inner.sessions.len(), CAP);
         assert!(gate.validated_for_session("0", &identity).await.is_none());
         assert!(gate.validated_for_session("1", &identity).await.is_none());
         for index in CAP..CAP + 2 {
@@ -1292,7 +1634,7 @@ mod tests {
             )
         })
         .await;
-        assert_eq!(gate.sessions.len(), 2);
+        assert_eq!(gate.inner.sessions.len(), 2);
         for index in CAP..CAP + 2 {
             assert_eq!(
                 gate.validated_for_session(&index.to_string(), &identity)
@@ -1310,7 +1652,7 @@ mod tests {
             )
         })
         .await;
-        assert!(gate.sessions.is_empty());
+        assert!(gate.inner.sessions.is_empty());
     }
 
     // -- validation helpers ----------------------------------------------

@@ -94,17 +94,19 @@ fn write_len_varint(buf: &mut Vec<u8>, len: usize) {
 // Header filtering (pure layer)
 // ---------------------------------------------------------------------------
 
-/// Normalize an HTTP `content-type` header value for BRC-104/BRC-118 signing.
+/// Normalize an HTTP `content-type` header value for BRC-104/BRC-118 signing
+/// without heap allocation.
 ///
 /// Preserves the full trimmed header (including `; boundary=...`) for
 /// `multipart/form-data` per BRC-118; strips `;...` parameters and trims for
 /// all other media types.
-fn normalize_content_type(raw: &str) -> String {
+#[must_use]
+fn normalize_content_type_borrowed(raw: &str) -> &str {
     let media_type = raw.split(';').next().unwrap_or("").trim();
     if media_type.eq_ignore_ascii_case("multipart/form-data") {
-        raw.trim().to_string()
+        raw.trim()
     } else {
-        media_type.to_string()
+        media_type
     }
 }
 
@@ -115,6 +117,14 @@ pub(crate) fn is_bound_request_header(lower_name: &str) -> bool {
     lower_name.starts_with("x-bsv-")
         || lower_name == "content-type"
         || lower_name == "authorization"
+}
+
+/// Returns `true` if a lowercased header name is bound by BRC-104 response
+/// signing (`x-bsv-*` excluding `x-bsv-auth*`, or `authorization`).
+#[must_use]
+pub(crate) fn is_bound_response_header(lower_name: &str) -> bool {
+    !lower_name.starts_with("x-bsv-auth")
+        && (lower_name.starts_with("x-bsv-") || lower_name == "authorization")
 }
 
 /// Returns `true` if a header value contains unsafe control characters (`\r`, `\n`, `\0`).
@@ -135,7 +145,7 @@ pub fn filter_and_sort_request_headers(headers: &[(String, String)]) -> Vec<(Str
             }
             if key.starts_with("x-bsv-") || key == "content-type" || key == "authorization" {
                 let value = if key == "content-type" {
-                    normalize_content_type(v)
+                    normalize_content_type_borrowed(v).to_string()
                 } else {
                     v.clone()
                 };
@@ -174,27 +184,57 @@ pub fn filter_and_sort_response_headers(headers: &[(String, String)]) -> Vec<(St
 // Payload serialization (pure layer)
 // ---------------------------------------------------------------------------
 
-/// Serialize a request payload for BRC-103/104 signature verification.
-///
-/// An empty `path` is normalized to `"/"` to match TypeScript `new URL(...).pathname`
-/// and Go `go-sdk/auth/authpayload`.
-#[must_use]
-pub fn serialize_request_payload(
+fn varint_encoded_len(len: usize) -> usize {
+    if len < 0xfd {
+        1
+    } else if len <= 0xffff {
+        3
+    } else if len <= 0xffff_ffff {
+        5
+    } else {
+        9
+    }
+}
+
+pub(crate) fn serialize_request_payload_borrowed(
     request_nonce: &[u8],
     method: &str,
     path: &str,
     query: &str,
-    headers: &[(String, String)],
+    headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> Vec<u8> {
-    let mut buf = Vec::new();
+    let normalized_path = if path.is_empty() { "/" } else { path };
+    let headers_cap: usize = headers
+        .iter()
+        .map(|(k, v)| varint_encoded_len(k.len()) + k.len() + varint_encoded_len(v.len()) + v.len())
+        .sum();
+    let query_cap = if query.is_empty() {
+        9
+    } else {
+        varint_encoded_len(query.len()) + query.len()
+    };
+    let body_cap = match body {
+        Some(b) if !b.is_empty() => varint_encoded_len(b.len()) + b.len(),
+        _ => 9,
+    };
+    let total_cap = request_nonce.len()
+        + varint_encoded_len(method.len())
+        + method.len()
+        + varint_encoded_len(normalized_path.len())
+        + normalized_path.len()
+        + query_cap
+        + varint_encoded_len(headers.len())
+        + headers_cap
+        + body_cap;
+
+    let mut buf = Vec::with_capacity(total_cap);
     buf.extend_from_slice(request_nonce);
 
     let method_bytes = method.as_bytes();
     write_len_varint(&mut buf, method_bytes.len());
     buf.extend_from_slice(method_bytes);
 
-    let normalized_path = if path.is_empty() { "/" } else { path };
     let path_bytes = normalized_path.as_bytes();
     write_len_varint(&mut buf, path_bytes.len());
     buf.extend_from_slice(path_bytes);
@@ -230,15 +270,27 @@ pub fn serialize_request_payload(
     buf
 }
 
-/// Serialize a response payload for BRC-103/104 signature verification.
-#[must_use]
-pub fn serialize_response_payload(
+pub(crate) fn serialize_response_payload_borrowed(
     request_nonce: &[u8],
     status_code: u16,
-    headers: &[(String, String)],
+    headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> Vec<u8> {
-    let mut buf = Vec::new();
+    let headers_cap: usize = headers
+        .iter()
+        .map(|(k, v)| varint_encoded_len(k.len()) + k.len() + varint_encoded_len(v.len()) + v.len())
+        .sum();
+    let body_cap = match body {
+        Some(b) if !b.is_empty() => varint_encoded_len(b.len()) + b.len(),
+        _ => 9,
+    };
+    let total_cap = request_nonce.len()
+        + varint_encoded_len(usize::from(status_code))
+        + varint_encoded_len(headers.len())
+        + headers_cap
+        + body_cap;
+
+    let mut buf = Vec::with_capacity(total_cap);
     buf.extend_from_slice(request_nonce);
 
     write_varint_num(&mut buf, i64::from(status_code));
@@ -266,6 +318,41 @@ pub fn serialize_response_payload(
     buf
 }
 
+/// Serialize a request payload for BRC-103/104 signature verification.
+///
+/// An empty `path` is normalized to `"/"` to match TypeScript `new URL(...).pathname`
+/// and Go `go-sdk/auth/authpayload`.
+#[must_use]
+pub fn serialize_request_payload(
+    request_nonce: &[u8],
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Vec<u8> {
+    let borrowed: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    serialize_request_payload_borrowed(request_nonce, method, path, query, &borrowed, body)
+}
+
+/// Serialize a response payload for BRC-103/104 signature verification.
+#[must_use]
+pub fn serialize_response_payload(
+    request_nonce: &[u8],
+    status_code: u16,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+) -> Vec<u8> {
+    let borrowed: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    serialize_response_payload_borrowed(request_nonce, status_code, &borrowed, body)
+}
+
 // ---------------------------------------------------------------------------
 // HTTP wrapper layer (axum/http types)
 // ---------------------------------------------------------------------------
@@ -283,6 +370,63 @@ pub fn headers_from_map(headers: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Single-pass zero-allocation extraction and strict validation of bound
+/// BRC-104 request headers (`content-type`, `authorization`, `x-bsv-*`).
+///
+/// Rejects duplicate, non-UTF-8, or control-character-tainted bound headers
+/// (including `x-bsv-auth*`) and returns the sorted `(name, normalized_value)`
+/// slice pairs included in the BRC-104 request signature preimage.
+///
+/// # Errors
+/// Returns [`AuthMiddlewareError::MalformedRequest`] on invalid bound headers.
+pub(crate) fn extract_and_validate_bound_request_headers(
+    headers: &HeaderMap,
+) -> Result<Vec<(&str, &str)>, AuthMiddlewareError> {
+    let mut signed: Vec<(&str, &str)> = Vec::new();
+    let mut seen_auth: Vec<&str> = Vec::new();
+
+    for (k, v) in headers {
+        // `http::HeaderName::as_str()` is guaranteed lowercase ASCII.
+        let name = k.as_str();
+        if !is_bound_request_header(name) {
+            continue;
+        }
+        let val = v.to_str().map_err(|_| {
+            AuthMiddlewareError::MalformedRequest(format!(
+                "non-UTF-8 value for bound header: {name}"
+            ))
+        })?;
+        if contains_unsafe_header_char(val) {
+            return Err(AuthMiddlewareError::MalformedRequest(format!(
+                "unsafe control character in bound header: {name}"
+            )));
+        }
+        if name.starts_with("x-bsv-auth") {
+            if seen_auth.contains(&name) {
+                return Err(AuthMiddlewareError::MalformedRequest(format!(
+                    "duplicate bound request header: {name}"
+                )));
+            }
+            seen_auth.push(name);
+        } else {
+            if signed.iter().any(|(existing, _)| *existing == name) {
+                return Err(AuthMiddlewareError::MalformedRequest(format!(
+                    "duplicate bound request header: {name}"
+                )));
+            }
+            let normalized = if name == "content-type" {
+                normalize_content_type_borrowed(val)
+            } else {
+                val
+            };
+            signed.push((name, normalized));
+        }
+    }
+
+    signed.sort_by(|(a, _), (b, _)| locale_compare_header_name(a, b));
+    Ok(signed)
+}
+
 /// Extract and strictly validate HTTP request headers for BRC-104 signing.
 ///
 /// # Errors
@@ -293,39 +437,88 @@ pub fn headers_from_map(headers: &HeaderMap) -> Vec<(String, String)> {
 pub fn extract_and_validate_headers(
     headers: &HeaderMap,
 ) -> Result<Vec<(String, String)>, AuthMiddlewareError> {
-    let mut seen_bound: HashSet<String> = HashSet::new();
+    let mut seen_bound: HashSet<&str> = HashSet::new();
     let mut out = Vec::with_capacity(headers.len());
 
     for (k, v) in headers {
-        let lower = k.as_str().to_ascii_lowercase();
-        let is_bound = is_bound_request_header(&lower);
-
-        if is_bound {
-            if !seen_bound.insert(lower.clone()) {
+        // `http::HeaderName::as_str()` is guaranteed lowercase ASCII.
+        let name = k.as_str();
+        if is_bound_request_header(name) {
+            if !seen_bound.insert(name) {
                 return Err(AuthMiddlewareError::MalformedRequest(format!(
-                    "duplicate bound request header: {lower}"
+                    "duplicate bound request header: {name}"
                 )));
             }
             let val = v.to_str().map_err(|_| {
                 AuthMiddlewareError::MalformedRequest(format!(
-                    "non-UTF-8 value for bound header: {lower}"
+                    "non-UTF-8 value for bound header: {name}"
                 ))
             })?;
             if contains_unsafe_header_char(val) {
                 return Err(AuthMiddlewareError::MalformedRequest(format!(
-                    "unsafe control character in bound header: {lower}"
+                    "unsafe control character in bound header: {name}"
                 )));
             }
-            out.push((lower, val.to_string()));
+            out.push((name.to_string(), val.to_string()));
         } else if let Ok(val) = v.to_str() {
-            out.push((lower, val.to_string()));
+            out.push((name.to_string(), val.to_string()));
         }
     }
 
     Ok(out)
 }
 
+/// Strictly validate bound response headers and serialize a BRC-104 response
+/// payload without copying unbound headers or lossily coercing non-UTF-8 values.
+///
+/// # Errors
+/// Returns [`AuthMiddlewareError::ResponseSigningFailed`] if any bound response
+/// header (`x-bsv-*` excluding `x-bsv-auth*`, or `authorization`) is duplicated,
+/// contains non-UTF-8 bytes, or contains unsafe control characters (`\r`, `\n`, `\0`).
+pub fn try_serialize_from_http_response(
+    request_nonce: &[u8],
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Vec<u8>, AuthMiddlewareError> {
+    let mut bound: Vec<(&str, &str)> = Vec::new();
+    for (k, v) in headers {
+        let name = k.as_str();
+        if !is_bound_response_header(name) {
+            continue;
+        }
+        if bound.iter().any(|(existing, _)| *existing == name) {
+            return Err(AuthMiddlewareError::ResponseSigningFailed(format!(
+                "duplicate bound response header: {name}"
+            )));
+        }
+        let val = v.to_str().map_err(|_| {
+            AuthMiddlewareError::ResponseSigningFailed(format!(
+                "non-UTF-8 value for bound response header: {name}"
+            ))
+        })?;
+        if contains_unsafe_header_char(val) {
+            return Err(AuthMiddlewareError::ResponseSigningFailed(format!(
+                "unsafe control character in bound response header: {name}"
+            )));
+        }
+        bound.push((name, val));
+    }
+
+    bound.sort_by(|(a, _), (b, _)| locale_compare_header_name(a, b));
+    Ok(serialize_response_payload_borrowed(
+        request_nonce,
+        status.as_u16(),
+        &bound,
+        if body.is_empty() { None } else { Some(body) },
+    ))
+}
+
 /// Serialize a response payload from status code, headers, and body bytes.
+///
+/// Prefer [`try_serialize_from_http_response`] on production signing paths so
+/// duplicate, non-UTF-8, or control-character-tainted bound response headers
+/// are rejected rather than coerced.
 #[must_use]
 pub fn serialize_from_http_response(
     request_nonce: &[u8],
@@ -488,5 +681,59 @@ mod tests {
         );
         let extracted = extract_and_validate_headers(&map).unwrap();
         assert_eq!(extracted.len(), 2);
+    }
+
+    #[test]
+    fn test_try_serialize_from_http_response_rejects_duplicate_and_non_utf8_bound_headers() {
+        let nonce = [0x11u8; 32];
+
+        // Duplicate bound response header (x-bsv-*) -> Err(ResponseSigningFailed)
+        let mut dup_map = HeaderMap::new();
+        dup_map.append(
+            HeaderName::from_static("x-bsv-custom"),
+            HeaderValue::from_static("a"),
+        );
+        dup_map.append(
+            HeaderName::from_static("x-bsv-custom"),
+            HeaderValue::from_static("b"),
+        );
+        assert!(matches!(
+            try_serialize_from_http_response(&nonce, StatusCode::OK, &dup_map, b"ok"),
+            Err(AuthMiddlewareError::ResponseSigningFailed(_))
+        ));
+
+        // Non-UTF-8 bound response header -> Err(ResponseSigningFailed)
+        let mut non_utf8_map = HeaderMap::new();
+        non_utf8_map.insert(
+            HeaderName::from_static("x-bsv-bin"),
+            HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        assert!(matches!(
+            try_serialize_from_http_response(&nonce, StatusCode::OK, &non_utf8_map, b"ok"),
+            Err(AuthMiddlewareError::ResponseSigningFailed(_))
+        ));
+
+        // Valid bound headers + duplicate unbound headers -> Ok and matches legacy serializer
+        let mut ok_map = HeaderMap::new();
+        ok_map.insert(
+            HeaderName::from_static("x-bsv-foo"),
+            HeaderValue::from_static("bar"),
+        );
+        ok_map.insert(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_static("Bearer tok"),
+        );
+        ok_map.append(
+            HeaderName::from_static("set-cookie"),
+            HeaderValue::from_static("a=1"),
+        );
+        ok_map.append(
+            HeaderName::from_static("set-cookie"),
+            HeaderValue::from_static("b=2"),
+        );
+        let strict = try_serialize_from_http_response(&nonce, StatusCode::OK, &ok_map, b"hi")
+            .expect("valid response headers");
+        let legacy = serialize_from_http_response(&nonce, StatusCode::OK, &ok_map, b"hi");
+        assert_eq!(strict, legacy);
     }
 }

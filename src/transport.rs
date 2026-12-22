@@ -90,6 +90,15 @@ impl PendingRegistration {
     }
 }
 
+impl std::fmt::Debug for PendingRegistration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingRegistration")
+            .field("id", &self.id)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for PendingRegistration {
     fn drop(&mut self) {
         let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
@@ -121,6 +130,16 @@ pub struct AxumTransport {
     pending_timeout: Duration,
     /// Maximum number of concurrent pending registrations. Defaults to 1,000.
     max_pending: usize,
+}
+
+impl std::fmt::Debug for AxumTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AxumTransport")
+            .field("pending_len", &self.pending_len())
+            .field("max_pending", &self.max_pending)
+            .field("pending_timeout", &self.pending_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Backwards-compatibility alias for [`AxumTransport`].
@@ -187,12 +206,15 @@ impl AxumTransport {
     /// Register a bounded pending waiter by nonce, returning an RAII
     /// [`PendingRegistration`] that removes its exact registration on drop.
     ///
-    /// Does not spawn any background timer tasks and is immune to ABA removal
-    /// races.
+    /// Does not spawn any background timer tasks, rejects duplicate in-flight
+    /// nonces rather than overwriting an active caller, and is immune to ABA
+    /// removal races.
     ///
     /// # Errors
-    /// Returns [`AuthMiddlewareError::CapacityExceeded`] (`503 ERR_AUTH_CAPACITY`)
-    /// when `max_pending` is reached for a new key.
+    /// - Returns [`AuthMiddlewareError::MalformedRequest`] (`400 ERR_AUTH_MALFORMED`)
+    ///   if an in-flight registration already exists for `nonce`.
+    /// - Returns [`AuthMiddlewareError::CapacityExceeded`] (`503 ERR_AUTH_CAPACITY`)
+    ///   when `max_pending` is reached.
     pub fn try_register_pending(
         &self,
         nonce: String,
@@ -201,7 +223,12 @@ impl AxumTransport {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
         let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        if !guard.contains_key(&nonce) && guard.len() >= self.max_pending {
+        if guard.contains_key(&nonce) {
+            return Err(AuthMiddlewareError::MalformedRequest(
+                "duplicate in-flight authentication nonce".to_string(),
+            ));
+        }
+        if guard.len() >= self.max_pending {
             return Err(AuthMiddlewareError::CapacityExceeded);
         }
 
@@ -210,11 +237,7 @@ impl AxumTransport {
             sender: tx,
             timeout_handle: None,
         };
-        if let Some(old) = guard.insert(nonce.clone(), entry) {
-            if let Some(handle) = old.timeout_handle {
-                handle.abort();
-            }
-        }
+        guard.insert(nonce.clone(), entry);
         drop(guard);
 
         Ok(PendingRegistration {
@@ -694,8 +717,7 @@ mod tests {
         // Third distinct key must be rejected with CapacityExceeded (503).
         let err = transport
             .try_register_pending("k3".to_string())
-            .err()
-            .expect("must reject when pending cap reached");
+            .expect_err("must reject when pending cap reached");
         assert!(matches!(err, AuthMiddlewareError::CapacityExceeded));
 
         // Dropping guard1 frees capacity synchronously without ABA issues.
@@ -704,14 +726,25 @@ mod tests {
         let guard3 = transport.try_register_pending("k3".to_string()).unwrap();
         assert_eq!(transport.pending_len(), 2);
 
-        // Replacing k2 and dropping the old guard must NOT remove the new k2!
+        // Duplicate in-flight key must be rejected with 400 MalformedRequest
+        // WITHOUT disturbing caller #1's active registration.
+        let dup_err = transport
+            .try_register_pending("k2".to_string())
+            .expect_err("must reject duplicate in-flight nonce");
+        assert!(matches!(dup_err, AuthMiddlewareError::MalformedRequest(_)));
+        assert_eq!(transport.pending_len(), 2);
+
+        // Deliver to guard2, re-register k2 before dropping guard2, and verify
+        // dropping the older guard2 does NOT remove the newer k2 registration (ABA safety).
+        transport.send(make_message(Some("k2"))).await.unwrap();
         let guard2_new = transport.try_register_pending("k2".to_string()).unwrap();
-        drop(guard2);
+        let received1 = guard2.recv_with_timeout().await.unwrap();
+        assert_eq!(received1.your_nonce.as_deref(), Some("k2"));
         assert_eq!(transport.pending_len(), 2);
 
         transport.send(make_message(Some("k2"))).await.unwrap();
-        let received = guard2_new.recv_with_timeout().await.unwrap();
-        assert_eq!(received.your_nonce.as_deref(), Some("k2"));
+        let received2 = guard2_new.recv_with_timeout().await.unwrap();
+        assert_eq!(received2.your_nonce.as_deref(), Some("k2"));
 
         drop(guard3);
         assert_eq!(transport.pending_len(), 0);

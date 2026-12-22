@@ -34,16 +34,29 @@ pub const DEFAULT_MAX_TOTAL_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 /// Default timeout for reading an HTTP request or handshake body (30 seconds).
 pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default maximum number of concurrent HTTP body streams actively being read
+/// across requests, handshakes, and buffered responses (`503 ERR_AUTH_CAPACITY`
+/// once exceeded), mirroring TS `rawRequestBody.ts` `maxPending`.
+pub const DEFAULT_MAX_CONCURRENT_BODY_READS: usize = 1_000;
+
 /// Blocking admission decision returned by a [`CertificateAuthorizer`].
 ///
 /// `Accept` permits the SDK to complete certificate admission for the exact
 /// authenticated session and proof batch. `Reject` keeps that session closed
-/// and preserves the supplied reason for the signed HTTP refusal.
+/// and preserves the supplied reason for the HTTP `403 ERR_CERTIFICATE_REJECTED`
+/// response.
+///
+/// # Security — Client-Visible Rejection Reason
+///
+/// The string passed to [`CertificateAuthorizationDecision::Reject`] is emitted
+/// verbatim in the HTTP `403 ERR_CERTIFICATE_REJECTED` JSON `description` field.
+/// **Never** include internal database errors, SQL fragments, stack traces,
+/// internal hostnames, or sensitive key material in the rejection reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CertificateAuthorizationDecision {
     /// Admit the structurally valid certificate proof.
     Accept,
-    /// Refuse the proof with a caller-defined reason.
+    /// Refuse the proof with a **client-visible** static/sanitized reason string.
     Reject(String),
 }
 
@@ -61,6 +74,12 @@ pub enum CertificateAuthorizationDecision {
 /// Applications requiring revocation enforcement MUST check
 /// `cert.revocation_outpoint` inside this authorizer before returning
 /// [`CertificateAuthorizationDecision::Accept`].
+///
+/// # Security — Client-Visible Rejection Reason
+///
+/// Any string returned inside [`CertificateAuthorizationDecision::Reject`] is
+/// forwarded verbatim to the HTTP client in the `403 ERR_CERTIFICATE_REJECTED`
+/// JSON `description` field. Keep rejection strings static and sanitized.
 pub type CertificateAuthorizer = Box<
     dyn Fn(
             String,
@@ -110,6 +129,7 @@ impl<W: WalletInterface> std::fmt::Debug for AuthMiddlewareConfig<W> {
             .field("max_handshake_bytes", &self.max_handshake_bytes)
             .field("max_response_bytes", &self.max_response_bytes)
             .field("max_total_buffered_bytes", &self.max_total_buffered_bytes)
+            .field("max_concurrent_body_reads", &self.max_concurrent_body_reads)
             .field("body_read_timeout", &self.body_read_timeout)
             .field("certificate_wait_timeout", &self.certificate_wait_timeout)
             .field("max_certificate_waiters", &self.max_certificate_waiters)
@@ -188,6 +208,9 @@ pub struct AuthMiddlewareConfig<W: WalletInterface> {
     /// Maximum aggregate bytes buffered concurrently across all in-flight
     /// requests and responses. Defaults to [`DEFAULT_MAX_TOTAL_BUFFERED_BYTES`] (64 MiB).
     pub max_total_buffered_bytes: usize,
+    /// Maximum number of concurrent HTTP body streams actively being read.
+    /// Defaults to [`DEFAULT_MAX_CONCURRENT_BODY_READS`] (`1_000`).
+    pub max_concurrent_body_reads: usize,
     /// Maximum duration spent reading an HTTP request or handshake body.
     /// Defaults to [`DEFAULT_BODY_READ_TIMEOUT`] (30 seconds).
     pub body_read_timeout: Duration,
@@ -210,13 +233,14 @@ pub struct AuthMiddlewareConfig<W: WalletInterface> {
     /// is the idiomatic pattern for library consumers.
     ///
     /// When `Some(level)`, a default subscriber can be installed via
-    /// [`AuthMiddlewareConfig::try_init_tracing`] that filters log records at
-    /// or above `level`. Mirrors the `logLevel` option in the TypeScript
-    /// `auth-express-middleware`: `Level::ERROR` means only errors log,
-    /// `Level::DEBUG` means everything logs, and so on.
+    /// `AuthMiddlewareConfig::try_init_tracing` (available when the default
+    /// `tracing-init` feature is enabled) that filters log records at or above
+    /// `level`. Setting `log_level` alone does **not** install a subscriber.
     pub log_level: Option<tracing::Level>,
 }
 
+#[cfg(feature = "tracing-init")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tracing-init")))]
 impl<W: WalletInterface> AuthMiddlewareConfig<W> {
     /// Initialize a default `tracing_subscriber` using this config's `log_level`.
     ///
@@ -247,7 +271,8 @@ impl<W: WalletInterface> AuthMiddlewareConfig<W> {
 ///
 /// The wallet field is required; all other fields are optional with sensible
 /// defaults. Call `build()` to produce the final configuration, which returns
-/// an error if the wallet has not been set.
+/// an error if the wallet has not been set or if any configured limit is zero
+/// or incoherent.
 pub struct AuthMiddlewareConfigBuilder<W: WalletInterface> {
     wallet: Option<W>,
     allow_unauthenticated: bool,
@@ -261,6 +286,7 @@ pub struct AuthMiddlewareConfigBuilder<W: WalletInterface> {
     max_handshake_bytes: usize,
     max_response_bytes: usize,
     max_total_buffered_bytes: usize,
+    max_concurrent_body_reads: usize,
     body_read_timeout: Duration,
     certificate_wait_timeout: Duration,
     max_certificate_waiters: usize,
@@ -284,6 +310,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
             max_handshake_bytes: DEFAULT_MAX_HANDSHAKE_BYTES,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_total_buffered_bytes: DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
+            max_concurrent_body_reads: DEFAULT_MAX_CONCURRENT_BODY_READS,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             certificate_wait_timeout: Duration::ZERO,
             max_certificate_waiters: DEFAULT_MAX_CERTIFICATE_WAITERS,
@@ -366,6 +393,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
     }
 
     /// Set the maximum byte size of an authenticated general request body.
+    /// Must be non-zero and `<= max_total_buffered_bytes`.
     #[must_use]
     pub fn max_request_bytes(mut self, bytes: usize) -> Self {
         self.max_request_bytes = bytes;
@@ -373,6 +401,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
     }
 
     /// Set the maximum byte size of a `/.well-known/auth` handshake body.
+    /// Must be non-zero and `<= max_total_buffered_bytes`.
     #[must_use]
     pub fn max_handshake_bytes(mut self, bytes: usize) -> Self {
         self.max_handshake_bytes = bytes;
@@ -380,6 +409,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
     }
 
     /// Set the maximum byte size of a buffered BRC-104 signed response body.
+    /// Must be non-zero and `<= max_total_buffered_bytes`.
     #[must_use]
     pub fn max_response_bytes(mut self, bytes: usize) -> Self {
         self.max_response_bytes = bytes;
@@ -387,13 +417,24 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
     }
 
     /// Set the global in-flight buffered body byte ceiling across all requests.
+    /// Must be non-zero and at least as large as `max_request_bytes`,
+    /// `max_handshake_bytes`, and `max_response_bytes`.
     #[must_use]
     pub fn max_total_buffered_bytes(mut self, bytes: usize) -> Self {
         self.max_total_buffered_bytes = bytes;
         self
     }
 
+    /// Set the maximum number of concurrent HTTP body streams actively being
+    /// read before returning `503 ERR_AUTH_CAPACITY`. Must be non-zero.
+    #[must_use]
+    pub fn max_concurrent_body_reads(mut self, max_reads: usize) -> Self {
+        self.max_concurrent_body_reads = max_reads;
+        self
+    }
+
     /// Set the timeout for reading an HTTP request or handshake body.
+    /// Must be non-zero.
     #[must_use]
     pub fn body_read_timeout(mut self, timeout: Duration) -> Self {
         self.body_read_timeout = timeout;
@@ -411,9 +452,10 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
 
     /// Set the global maximum number of concurrent requests allowed to wait in
     /// the certificate wait gate before returning `503 ERR_AUTH_CAPACITY`.
+    /// Must be non-zero.
     #[must_use]
     pub fn max_certificate_waiters(mut self, max_waiters: usize) -> Self {
-        self.max_certificate_waiters = max_waiters.max(1);
+        self.max_certificate_waiters = max_waiters;
         self
     }
 
@@ -421,11 +463,12 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
     ///
     /// Setting this field only records the desired level on the built config —
     /// it does not itself install a subscriber. Call
-    /// [`AuthMiddlewareConfig::try_init_tracing`] after `build()` if you want
-    /// this crate to install a default `tracing_subscriber::fmt` subscriber
-    /// filtered at the given level. If you omit this call (or leave
-    /// `log_level` unset), the caller is expected to configure tracing
-    /// themselves, which is the idiomatic Rust library pattern.
+    /// `AuthMiddlewareConfig::try_init_tracing` (when the default
+    /// `tracing-init` feature is enabled) after `build()` if you want this
+    /// crate to install a default `tracing_subscriber::fmt` subscriber filtered
+    /// at the given level. If you omit this call (or leave `log_level` unset),
+    /// the caller is expected to configure tracing themselves, which is the
+    /// idiomatic Rust library pattern.
     #[must_use]
     pub fn log_level(mut self, level: tracing::Level) -> Self {
         self.log_level = Some(level);
@@ -435,11 +478,64 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
     /// Build the configuration.
     ///
     /// # Errors
-    /// Returns [`AuthMiddlewareError::Config`] if the wallet has not been set.
+    /// Returns [`AuthMiddlewareError::Config`] if the wallet has not been set,
+    /// any byte/concurrency/timeout limit is zero, or any per-message byte
+    /// limit exceeds `max_total_buffered_bytes`.
     pub fn build(self) -> Result<AuthMiddlewareConfig<W>, AuthMiddlewareError> {
         let wallet = self
             .wallet
             .ok_or_else(|| AuthMiddlewareError::Config("wallet is required".to_string()))?;
+
+        if self.max_request_bytes == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_request_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_handshake_bytes == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_handshake_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_response_bytes == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_response_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_total_buffered_bytes == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_total_buffered_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_concurrent_body_reads == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_concurrent_body_reads must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_certificate_waiters == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_certificate_waiters must be greater than zero".to_string(),
+            ));
+        }
+        if self.body_read_timeout.is_zero() {
+            return Err(AuthMiddlewareError::Config(
+                "body_read_timeout must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_request_bytes > self.max_total_buffered_bytes {
+            return Err(AuthMiddlewareError::Config(
+                "max_request_bytes cannot exceed max_total_buffered_bytes".to_string(),
+            ));
+        }
+        if self.max_handshake_bytes > self.max_total_buffered_bytes {
+            return Err(AuthMiddlewareError::Config(
+                "max_handshake_bytes cannot exceed max_total_buffered_bytes".to_string(),
+            ));
+        }
+        if self.max_response_bytes > self.max_total_buffered_bytes {
+            return Err(AuthMiddlewareError::Config(
+                "max_response_bytes cannot exceed max_total_buffered_bytes".to_string(),
+            ));
+        }
 
         let config = AuthMiddlewareConfig {
             wallet,
@@ -454,6 +550,7 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
             max_handshake_bytes: self.max_handshake_bytes,
             max_response_bytes: self.max_response_bytes,
             max_total_buffered_bytes: self.max_total_buffered_bytes,
+            max_concurrent_body_reads: self.max_concurrent_body_reads,
             body_read_timeout: self.body_read_timeout,
             certificate_wait_timeout: self.certificate_wait_timeout,
             max_certificate_waiters: self.max_certificate_waiters,
@@ -466,6 +563,8 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
             max_request_bytes = config.max_request_bytes,
             max_handshake_bytes = config.max_handshake_bytes,
             max_response_bytes = config.max_response_bytes,
+            max_total_buffered_bytes = config.max_total_buffered_bytes,
+            max_concurrent_body_reads = config.max_concurrent_body_reads,
             log_level = ?config.log_level,
             "auth middleware configured"
         );
@@ -864,6 +963,7 @@ mod tests {
         assert_eq!(config.log_level, Some(tracing::Level::WARN));
     }
 
+    #[cfg(feature = "tracing-init")]
     #[test]
     fn test_try_init_tracing_noop_when_level_is_none() {
         // When `log_level` is None, `try_init_tracing` must not install a
@@ -876,5 +976,86 @@ mod tests {
             .unwrap();
         assert!(config.log_level.is_none());
         assert!(config.try_init_tracing().is_ok());
+    }
+
+    #[test]
+    fn test_builder_rejects_zero_and_incoherent_limits() {
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_request_bytes(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_handshake_bytes(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_response_bytes(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_total_buffered_bytes(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_concurrent_body_reads(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_certificate_waiters(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .body_read_timeout(Duration::ZERO)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_total_buffered_bytes(1024)
+                .max_request_bytes(2048)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_total_buffered_bytes(1024)
+                .max_handshake_bytes(2048)
+                .max_request_bytes(512)
+                .max_response_bytes(512)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_total_buffered_bytes(1024)
+                .max_request_bytes(512)
+                .max_handshake_bytes(512)
+                .max_response_bytes(2048)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
     }
 }

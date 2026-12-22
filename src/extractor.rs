@@ -16,9 +16,12 @@ use bsv::auth::certificates::VerifiableCertificate;
 /// Inserted into request extensions by the auth middleware. When
 /// `allow_unauthenticated` is true and no auth headers are present,
 /// `identity_key` is set to `"unknown"`.
-#[derive(Clone, Debug)]
+///
+/// For authenticated requests, `identity_key` is always the canonical
+/// lowercase compressed secp256k1 public key hex from the verified session.
+#[derive(Clone)]
 pub struct Authenticated {
-    /// Compressed hex public key of the authenticated caller.
+    /// Canonical lowercase compressed hex public key of the authenticated caller.
     pub identity_key: String,
     /// Validated certificates presented by this exact authenticated BRC session.
     ///
@@ -27,6 +30,15 @@ pub struct Authenticated {
     /// certifier-PIN, type-PIN, and certifier-signature validation. Empty on
     /// non-cert-gated paths and for `allow_unauthenticated` passthrough.
     pub certificates: Vec<VerifiableCertificate>,
+}
+
+impl std::fmt::Debug for Authenticated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Authenticated")
+            .field("identity_key", &self.identity_key)
+            .field("certificates_count", &self.certificates.len())
+            .finish()
+    }
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for Authenticated {

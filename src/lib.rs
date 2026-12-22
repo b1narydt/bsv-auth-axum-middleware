@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
@@ -19,8 +20,8 @@ pub use certificate::{
 pub use config::{
     AuthMiddlewareConfig, AuthMiddlewareConfigBuilder, CertificateAuthorizationDecision,
     CertificateAuthorizer, OnCertificatesReceived, DEFAULT_BODY_READ_TIMEOUT,
-    DEFAULT_MAX_HANDSHAKE_BYTES, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_RESPONSE_BYTES,
-    DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
+    DEFAULT_MAX_CONCURRENT_BODY_READS, DEFAULT_MAX_HANDSHAKE_BYTES, DEFAULT_MAX_REQUEST_BYTES,
+    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
 };
 pub use error::AuthMiddlewareError;
 pub use extractor::{Authenticated, AuthenticatedSession};
