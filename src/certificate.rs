@@ -78,6 +78,11 @@ pub const MAX_REJECTION_REASON_BYTES: usize = 256;
 /// session table without bound.
 pub const MAX_GATE_SESSIONS: usize = 2_048;
 
+/// Maximum number of certificates accepted in a single `certificateResponse`
+/// message. Caps worst-case ECDSA verification work within a 1 MiB handshake
+/// payload.
+pub const MAX_CERTIFICATES_PER_MESSAGE: usize = 64;
+
 /// Minimum interval (in milliseconds) between inline `prune_sessions` sweeps
 /// during certificate admission so reconnect waves never trigger O(N x M)
 /// session-manager lock storms.
@@ -1021,11 +1026,11 @@ impl CertificateGate {
     /// Enforces a hard [`MAX_SESSION_REJECTIONS`] FIFO cap and truncates each
     /// stored reason to [`MAX_REJECTION_REASON_BYTES`] on a UTF-8 boundary so
     /// rejection floods cannot grow RAM without bound.
-    pub(crate) fn record_session_rejection(&self, session_nonce: &str, reason: String) {
+    pub(crate) fn record_session_rejection(&self, session_nonce: &str, reason: &str) {
         if self.is_any_committed_for_session(session_nonce) {
             return;
         }
-        let reason = truncate_utf8(&reason, MAX_REJECTION_REASON_BYTES);
+        let reason = truncate_utf8(reason, MAX_REJECTION_REASON_BYTES);
         {
             let mut state = self
                 .inner
@@ -1219,6 +1224,9 @@ impl CertificateGate {
             )
         };
         let policy = self.inner.policy.as_ref().ok_or_else(reject)?;
+        if context.certificates.len() > MAX_CERTIFICATES_PER_MESSAGE {
+            return Err(reject());
+        }
         // An empty batch passes structural checks here so the application's
         // blocking authorizer can explicitly accept or reject certificate-less
         // admission on a session that requested certificates.
@@ -1256,6 +1264,7 @@ impl CertificateGate {
     /// promotes it under the session write lock only when acceptance becomes
     /// terminal. Cancellation, rejection, or timeout drops the guard and rolls
     /// back only this provisional owner.
+    #[allow(clippy::too_many_lines)]
     async fn stage_authorized_session_batch<W>(
         &self,
         peer: &bsv::auth::peer::Peer<W>,
@@ -1955,7 +1964,7 @@ mod tests {
             } else {
                 // Rejection path.
                 tokio::task::yield_now().await;
-                gate.record_session_rejection(&nonce, format!("denied-{iter}"));
+                gate.record_session_rejection(&nonce, &format!("denied-{iter}"));
 
                 let outcome = waiter.await.unwrap().unwrap();
                 assert_eq!(
@@ -2131,9 +2140,9 @@ mod tests {
 
         for i in 0..(MAX_SESSION_REJECTIONS + 1_000) {
             let reason = if i % 2 == 0 {
-                long_ascii.clone()
+                long_ascii.as_str()
             } else {
-                long_utf8.clone()
+                long_utf8.as_str()
             };
             gate.record_session_rejection(&format!("rej-{i}"), reason);
         }
@@ -2164,7 +2173,7 @@ mod tests {
     async fn gate_maps_compact_after_churn_and_prune() {
         let gate = CertificateGate::new();
         for i in 0..MAX_SESSION_REJECTIONS {
-            gate.record_session_rejection(&format!("churn-{i}"), "denied".to_string());
+            gate.record_session_rejection(&format!("churn-{i}"), "denied");
         }
         let peak_cap = gate.session_rejections_capacity();
         assert!(peak_cap >= MAX_SESSION_REJECTIONS);
@@ -2469,7 +2478,7 @@ mod tests {
             .sessions
             .insert("committed-nonce".to_string(), record);
 
-        gate.record_session_rejection("committed-nonce", "late rejection".to_string());
+        gate.record_session_rejection("committed-nonce", "late rejection");
         assert!(
             !gate
                 .inner
@@ -2484,7 +2493,7 @@ mod tests {
             let g = gate.clone();
             tasks.push(tokio::spawn(async move {
                 for i in 0..100usize {
-                    g.record_session_rejection(&format!("rej-{t}-{i}"), format!("r-{t}-{i}"));
+                    g.record_session_rejection(&format!("rej-{t}-{i}"), &format!("r-{t}-{i}"));
                 }
             }));
         }
@@ -2530,7 +2539,7 @@ mod tests {
                         .inner
                         .sessions
                         .insert("reused-nonce".to_string(), new_record);
-                    gate_swap.record_session_rejection("reused-nonce", "new-gen-reject".into());
+                    gate_swap.record_session_rejection("reused-nonce", "new-gen-reject");
                     gate_swap.inner.session_waiters.insert(
                         "reused-nonce".to_string(),
                         Arc::new(SessionWaiterSlot::new()),

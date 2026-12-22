@@ -42,7 +42,7 @@ use tracing::{debug, error, warn};
 use crate::certificate::{
     truncate_utf8, CertificateGate, CertificateGateWeak, CertificateValidationPolicy,
     SessionPrunerGuard, SessionWaitOutcome, DEFAULT_MAX_CERTIFICATE_WAITERS,
-    MAX_REJECTION_REASON_BYTES,
+    MAX_CERTIFICATES_PER_MESSAGE, MAX_REJECTION_REASON_BYTES,
 };
 use crate::config::{
     AuthMiddlewareConfig, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_MAX_CONCURRENT_BODY_READS,
@@ -55,7 +55,7 @@ use crate::extractor::{Authenticated, AuthenticatedRef, AuthenticatedSession};
 use crate::helpers::{
     build_general_auth_message_borrowed, extract_validated_auth_and_bound_headers,
     is_valid_compressed_pubkey_hex, is_valid_compressed_pubkey_hex_syntax, is_valid_nonce_base64,
-    ValidatedAuthHeaders,
+    ValidatedAuthHeaders, REQUEST_ID_BYTES,
 };
 use crate::payload::{
     extract_and_validate_bound_request_headers, try_serialize_from_http_response,
@@ -228,70 +228,73 @@ impl Drop for BudgetReservation {
     }
 }
 
-/// Single-frame zero-copy request [`Body`] holding a [`BudgetReservation`]
-/// until the downstream handler consumes or drops the request body.
-///
-/// Releasing on consumption avoids double-charging zero-copy echo handlers
-/// (`|body: Bytes| async move { body }`) when the same `Bytes` buffer is
-/// immediately re-accounted by `handle_response_signing`.
-struct BudgetedRequestBody {
-    bytes: Option<Bytes>,
-    _reservation: BudgetReservation,
-}
-
-impl http_body::Body for BudgetedRequestBody {
-    type Data = Bytes;
-    type Error = std::convert::Infallible;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        match self.bytes.take() {
-            Some(bytes) if !bytes.is_empty() => {
-                Poll::Ready(Some(Ok(http_body::Frame::data(bytes))))
-            }
-            _ => Poll::Ready(None),
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.bytes.as_ref().is_none_or(Bytes::is_empty)
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        http_body::SizeHint::with_exact(self.bytes.as_ref().map_or(0, Bytes::len) as u64)
-    }
-}
-
-fn budgeted_request_body(bytes: Bytes, reservation: BudgetReservation) -> Body {
-    if bytes.is_empty() {
-        drop(reservation);
-        Body::empty()
-    } else {
-        Body::new(BudgetedRequestBody {
-            bytes: Some(bytes),
-            _reservation: reservation,
-        })
-    }
-}
-
-/// Owner wrapper tying a response [`BudgetReservation`] directly to the backing
+/// Owner wrapper tying a [`BudgetReservation`] directly to the backing
 /// [`Bytes`] allocation via [`Bytes::from_owner`].
 ///
 /// Because the reservation lives inside the `Bytes` vtable, `BufferBudget`
-/// stays charged until every `Bytes` handle or slice derived from this response
-/// buffer is actually dropped — including inside Hyper's HTTP/1.1 `WriteBuf` or
-/// HTTP/2 `SendBuf` awaiting slow TCP drain — while `Body::from(bytes)` still
-/// yields a single zero-copy frame with an exact `SizeHint`.
-struct BudgetedBytes {
+/// stays charged until every `Bytes` handle or slice derived from this buffer
+/// is actually dropped — across slow handler awaits for request bodies and
+/// inside Hyper's HTTP/1.1 `WriteBuf` or HTTP/2 `SendBuf` for response bodies
+/// — while `Body::from(bytes)` still yields a single zero-copy frame with an
+/// exact `SizeHint`.
+struct BudgetedBytes<R = BudgetReservation> {
     bytes: Bytes,
-    _reservation: BudgetReservation,
+    _reservation: R,
 }
 
-impl AsRef<[u8]> for BudgetedBytes {
+impl<R> AsRef<[u8]> for BudgetedBytes<R> {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+/// Weak tracker for an in-flight request's [`BudgetedBytes`] reservation so
+/// zero-copy echo handlers (`|body: Bytes| async move { body }`) are never
+/// double-charged when the same live request `Bytes` buffer (or a sub-slice)
+/// is returned directly as the response body.
+struct ActiveRequestBudget {
+    start: usize,
+    len: usize,
+    reservation: Weak<BudgetReservation>,
+}
+
+impl ActiveRequestBudget {
+    fn covers(&self, slice: &[u8]) -> bool {
+        if slice.is_empty() || self.reservation.strong_count() == 0 {
+            return false;
+        }
+        let ptr = slice.as_ptr().addr();
+        let Some(end) = ptr.checked_add(slice.len()) else {
+            return false;
+        };
+        let Some(self_end) = self.start.checked_add(self.len) else {
+            return false;
+        };
+        ptr >= self.start && end <= self_end
+    }
+}
+
+fn budgeted_request_body(
+    bytes: Bytes,
+    reservation: BudgetReservation,
+) -> (Body, Option<ActiveRequestBudget>) {
+    if bytes.is_empty() {
+        drop(reservation);
+        (Body::empty(), None)
+    } else {
+        let start = bytes.as_ptr().addr();
+        let len = bytes.len();
+        let reservation = Arc::new(reservation);
+        let active = ActiveRequestBudget {
+            start,
+            len,
+            reservation: Arc::downgrade(&reservation),
+        };
+        let body = Body::from(Bytes::from_owner(BudgetedBytes {
+            bytes,
+            _reservation: reservation,
+        }));
+        (body, Some(active))
     }
 }
 
@@ -299,6 +302,11 @@ fn budgeted_response_body(bytes: Bytes, reservation: BudgetReservation) -> Body 
     if bytes.is_empty() {
         drop(reservation);
         Body::empty()
+    } else if reservation.reserved == 0 {
+        // Zero-copy echoed request `Bytes` already owns its live
+        // `BudgetedBytes<Arc<BudgetReservation>>` reservation inside its vtable.
+        drop(reservation);
+        Body::from(bytes)
     } else {
         Body::from(Bytes::from_owner(BudgetedBytes {
             bytes,
@@ -439,16 +447,22 @@ fn parse_declared_content_length(
     Ok(Some(len))
 }
 
+struct BodyReadContext<'a> {
+    max_bytes: usize,
+    timeout: Duration,
+    budget: &'a Arc<BufferBudget>,
+    is_response: bool,
+    is_head_response: bool,
+    active_req_budget: Option<&'a ActiveRequestBudget>,
+}
+
+#[allow(clippy::too_many_lines)]
 async fn read_bounded_body(
     headers: &HeaderMap,
     mut body: Body,
-    max_bytes: usize,
-    timeout: Duration,
-    budget: &Arc<BufferBudget>,
-    is_response: bool,
-    is_head_response: bool,
+    ctx: &BodyReadContext<'_>,
 ) -> Result<(Bytes, BudgetReservation), AuthMiddlewareError> {
-    if !is_response {
+    if !ctx.is_response {
         validate_request_content_encoding(headers)?;
     }
 
@@ -456,104 +470,144 @@ async fn read_bounded_body(
     // Never pre-reserve untrusted Content-Length bytes before data arrives: a
     // slowloris client declaring 1 MiB and sending 0 bytes must not exhaust the
     // global buffer budget for honest peers.
-    let declared_len =
-        parse_declared_content_length(headers, max_bytes, is_response, is_head_response)?;
+    let declared_len = parse_declared_content_length(
+        headers,
+        ctx.max_bytes,
+        ctx.is_response,
+        ctx.is_head_response,
+    )?;
 
     // Cap concurrent in-flight body readers to bound slow-body task fan-out.
-    let _reader_guard = budget.try_acquire_reader()?;
-    let mut reservation = budget.empty_reservation();
+    let _reader_guard = ctx.budget.try_acquire_reader()?;
+    let mut reservation = ctx.budget.empty_reservation();
 
     let too_large = || {
-        if is_response {
+        if ctx.is_response {
             AuthMiddlewareError::ResponseTooLarge
         } else {
             AuthMiddlewareError::PayloadTooLarge
         }
     };
 
-    let read_result: Result<Bytes, AuthMiddlewareError> = tokio::time::timeout(timeout, async {
-        let mut total_len: usize = 0;
-        let mut single_frame: Option<Bytes> = None;
-        let mut chunks: Vec<Bytes> = Vec::new();
+    let read_result: Result<Bytes, AuthMiddlewareError> =
+        tokio::time::timeout(ctx.timeout, async {
+            let mut total_len: usize = 0;
+            let mut single_frame: Option<Bytes> = None;
+            let mut chunks: Vec<Bytes> = Vec::new();
+            let mut reused_req_budget = false;
 
-        while let Some(frame_res) = body.frame().await {
-            let frame = match frame_res {
-                Ok(frame) => frame,
-                Err(err) => {
-                    warn!(error = %err, is_response, "failed to read HTTP body stream");
-                    return Err(if is_response {
-                        AuthMiddlewareError::ResponseSigningFailed(
-                            "Failed to read response body".to_string(),
-                        )
-                    } else {
-                        AuthMiddlewareError::MalformedRequest(
-                            "failed to read request body".to_string(),
-                        )
-                    });
+            while let Some(frame_res) = body.frame().await {
+                let frame = match frame_res {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            is_response = ctx.is_response,
+                            "failed to read HTTP body stream"
+                        );
+                        return Err(if ctx.is_response {
+                            AuthMiddlewareError::ResponseSigningFailed(
+                                "Failed to read response body".to_string(),
+                            )
+                        } else {
+                            AuthMiddlewareError::MalformedRequest(
+                                "failed to read request body".to_string(),
+                            )
+                        });
+                    }
+                };
+
+                let Ok(data) = frame.into_data() else {
+                    // Ignore HTTP trailers; BRC-104 signs body bytes only.
+                    continue;
+                };
+                if data.is_empty() {
+                    continue;
                 }
-            };
 
-            let Ok(data) = frame.into_data() else {
-                // Ignore HTTP trailers; BRC-104 signs body bytes only.
-                continue;
-            };
-            if data.is_empty() {
-                continue;
+                let new_total = total_len.checked_add(data.len()).ok_or_else(too_large)?;
+                if new_total > ctx.max_bytes {
+                    return Err(too_large());
+                }
+
+                // Skip double-charging frames that are zero-copy sub-slices of
+                // the live request `BudgetedBytes` buffer already accounted in
+                // `BufferBudget`.
+                if ctx
+                    .active_req_budget
+                    .is_some_and(|active| active.covers(&data))
+                {
+                    reused_req_budget = true;
+                } else {
+                    // Reserve budget incrementally as actual bytes arrive, BEFORE
+                    // copying or retaining them.
+                    reservation.try_add(data.len())?;
+                }
+                total_len = new_total;
+
+                if !chunks.is_empty() {
+                    chunks.push(data);
+                } else if let Some(first) = single_frame.take() {
+                    // Collect multi-frame chunks without geometric BytesMut doubling;
+                    // flatten once below with exact `total_len` capacity.
+                    chunks.push(first);
+                    chunks.push(data);
+                } else {
+                    single_frame = Some(data);
+                }
             }
-
-            let new_total = total_len.checked_add(data.len()).ok_or_else(too_large)?;
-            if new_total > max_bytes {
-                return Err(too_large());
-            }
-
-            // Reserve budget incrementally as actual bytes arrive, BEFORE
-            // copying or retaining them.
-            reservation.try_add(data.len())?;
-            total_len = new_total;
 
             if !chunks.is_empty() {
-                chunks.push(data);
-            } else if let Some(first) = single_frame.take() {
-                // Collect multi-frame chunks without geometric BytesMut doubling;
-                // flatten once below with exact `total_len` capacity.
-                chunks.push(first);
-                chunks.push(data);
+                // Account for the transient flatten copy allocation in BufferBudget
+                // while both `chunks` and `buf` are live.
+                let req_held = if reused_req_budget {
+                    ctx.active_req_budget.map_or(0, |active| active.len)
+                } else {
+                    0
+                };
+                let already_held = reservation.reserved.saturating_add(req_held);
+                let mut flatten_guard =
+                    ctx.budget.try_reserve_transient(total_len, already_held)?;
+                let mut buf = BytesMut::with_capacity(total_len);
+                for chunk in chunks {
+                    buf.extend_from_slice(&chunk);
+                }
+                // `chunks` has been moved and dropped, releasing any echoed
+                // request `Bytes` frames. Ensure `reservation` holds the full
+                // `total_len` for the newly allocated `buf`.
+                let deficit = total_len.saturating_sub(reservation.reserved);
+                if deficit > 0 {
+                    let transfer = deficit.min(flatten_guard.reserved);
+                    flatten_guard.reserved -= transfer;
+                    reservation.reserved += transfer;
+                    let remaining = deficit - transfer;
+                    if remaining > 0 {
+                        reservation.try_add(remaining)?;
+                    }
+                }
+                drop(flatten_guard);
+                Ok(buf.freeze())
+            } else if let Some(frame) = single_frame {
+                Ok(frame)
             } else {
-                single_frame = Some(data);
+                Ok(Bytes::new())
             }
-        }
-
-        if !chunks.is_empty() {
-            // Account for the transient flatten copy allocation in BufferBudget
-            // while both `chunks` and `buf` are live, then release immediately.
-            let flatten_guard = budget.try_reserve_transient(total_len, reservation.reserved)?;
-            let mut buf = BytesMut::with_capacity(total_len);
-            for chunk in chunks {
-                buf.extend_from_slice(&chunk);
-            }
-            drop(flatten_guard);
-            Ok(buf.freeze())
-        } else if let Some(frame) = single_frame {
-            Ok(frame)
-        } else {
-            Ok(Bytes::new())
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        warn!(is_response, "timed out reading HTTP body");
-        Err(if is_response {
-            AuthMiddlewareError::ResponseSigningFailed(
-                "Timed out reading response body".to_string(),
-            )
-        } else {
-            AuthMiddlewareError::RequestTimeout
         })
-    });
+        .await
+        .unwrap_or_else(|_| {
+            warn!(is_response = ctx.is_response, "timed out reading HTTP body");
+            Err(if ctx.is_response {
+                AuthMiddlewareError::ResponseSigningFailed(
+                    "Timed out reading response body".to_string(),
+                )
+            } else {
+                AuthMiddlewareError::RequestTimeout
+            })
+        });
 
     let collected = read_result?;
 
-    if !is_response {
+    if !ctx.is_response {
         if let Some(expected) = declared_len {
             if collected.len() != expected {
                 return Err(AuthMiddlewareError::MalformedRequest(
@@ -978,6 +1032,7 @@ impl<W: WalletInterface + Clone + 'static> AuthLayer<W> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn setup_certificate_gate<W: WalletInterface + Clone + 'static>(
     config: &AuthMiddlewareConfig<W>,
     peer: &Arc<Peer<W>>,
@@ -1037,7 +1092,7 @@ fn setup_certificate_gate<W: WalletInterface + Clone + 'static>(
                 Ok(validated) => validated,
                 Err(error) => {
                     let reason = format!("middleware certificate policy rejected proof: {error}");
-                    gate.record_session_rejection(&context.session_nonce, reason.clone());
+                    gate.record_session_rejection(&context.session_nonce, &reason);
                     return bsv::auth::CertificateAuthorizationDecision::Reject(reason);
                 }
             };
@@ -1051,7 +1106,7 @@ fn setup_certificate_gate<W: WalletInterface + Clone + 'static>(
                     let Some(peer) = peer.upgrade() else {
                         let reason =
                             "certificate admission peer is no longer available".to_string();
-                        gate.record_session_rejection(&context.session_nonce, reason.clone());
+                        gate.record_session_rejection(&context.session_nonce, &reason);
                         return bsv::auth::CertificateAuthorizationDecision::Reject(reason);
                     };
                     match gate
@@ -1062,13 +1117,13 @@ fn setup_certificate_gate<W: WalletInterface + Clone + 'static>(
                         Err(error) => {
                             let reason =
                                 format!("middleware certificate policy rejected proof: {error}");
-                            gate.record_session_rejection(&context.session_nonce, reason.clone());
+                            gate.record_session_rejection(&context.session_nonce, &reason);
                             bsv::auth::CertificateAuthorizationDecision::Reject(reason)
                         }
                     }
                 }
                 crate::config::CertificateAuthorizationDecision::Reject(reason) => {
-                    gate.record_session_rejection(&context.session_nonce, reason.clone());
+                    gate.record_session_rejection(&context.session_nonce, &reason);
                     bsv::auth::CertificateAuthorizationDecision::Reject(reason)
                 }
             }
@@ -1294,6 +1349,7 @@ fn validate_authenticated_request_head(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_non_handshake_request<S, W>(
     req: Request<Body>,
     mut inner: S,
@@ -1344,11 +1400,14 @@ where
         let (body_bytes, body_reservation) = match read_bounded_body(
             &parts.headers,
             body,
-            state.limits.max_request_bytes,
-            state.limits.body_read_timeout,
-            &state.limits.buffer_budget,
-            false,
-            false,
+            &BodyReadContext {
+                max_bytes: state.limits.max_request_bytes,
+                timeout: state.limits.body_read_timeout,
+                budget: &state.limits.buffer_budget,
+                is_response: false,
+                is_head_response: false,
+                active_req_budget: None,
+            },
         )
         .await
         {
@@ -1356,25 +1415,38 @@ where
             Err(err) => return Ok(with_connection_close(err.into_response())),
         };
 
-        // Account for the transient serialized signing payload inside
-        // `BufferBudget` while `auth_msg` is alive during signature verification.
-        let verify_payload_reservation = if body_bytes.is_empty() {
+        let query: Cow<'_, str> = match parts.uri.query().filter(|q| !q.is_empty()) {
+            Some(q) => Cow::Owned(format!("?{q}")),
+            None => Cow::Borrowed(""),
+        };
+
+        // Account for the transient serialized signing payload (body + method/
+        // URI/bound headers) inside `BufferBudget` while `auth_msg` is alive
+        // during signature verification.
+        let approx_meta_bytes = REQUEST_ID_BYTES
+            .saturating_add(parts.method.as_str().len())
+            .saturating_add(parts.uri.path().len())
+            .saturating_add(query.len())
+            .saturating_add(sorted_bound_headers.iter().fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(k.len())
+                    .saturating_add(v.len())
+                    .saturating_add(16)
+            }))
+            .saturating_add(32);
+        let desired_verify_bytes = body_bytes.len().saturating_add(approx_meta_bytes);
+        let verify_payload_reservation = if body_bytes.is_empty() && approx_meta_bytes <= 1024 {
             None
         } else {
             match state
                 .limits
                 .buffer_budget
-                .try_reserve_transient(body_bytes.len(), body_reservation.reserved)
+                .try_reserve_transient(desired_verify_bytes, body_reservation.reserved)
             {
                 Ok(res) => Some(res),
                 Err(err) => return Ok(err.into_response()),
             }
         };
 
-        let query: Cow<'_, str> = match parts.uri.query().filter(|q| !q.is_empty()) {
-            Some(q) => Cow::Owned(format!("?{q}")),
-            None => Cow::Borrowed(""),
-        };
         let auth_msg = build_general_auth_message_borrowed(
             parts.method.as_str(),
             parts.uri.path(),
@@ -1442,10 +1514,12 @@ where
         });
     }
 
-    // 6. Re-inject body carrying its BufferBudget reservation so memory
-    //    accounting releases as soon as the handler consumes or drops the
-    //    request body, avoiding double-charging zero-copy echo handlers.
-    let request = Request::from_parts(parts, budgeted_request_body(body_bytes, body_reservation));
+    // 6. Re-inject body wrapped in `Bytes::from_owner` so `BufferBudget` stays
+    //    charged across the handler's `Bytes` extraction and async awaits,
+    //    while `active_req_budget` prevents double-charging zero-copy echo
+    //    handlers that return the same live request `Bytes` buffer.
+    let (req_body, active_req_budget) = budgeted_request_body(body_bytes, body_reservation);
+    let request = Request::from_parts(parts, req_body);
     let service_resp = inner.call(request).await?;
 
     Ok(finish_authenticated_response(
@@ -1454,6 +1528,7 @@ where
         &validated,
         &state.limits,
         is_head_request,
+        active_req_budget.as_ref(),
     )
     .await)
 }
@@ -1464,6 +1539,7 @@ async fn finish_authenticated_response<W: WalletInterface + 'static>(
     validated: &ValidatedAuthHeaders,
     limits: &MiddlewareLimits,
     is_head_request: bool,
+    active_req_budget: Option<&ActiveRequestBudget>,
 ) -> Response<Body> {
     // Honour two-sided ApplicationManagedResponse opt-in (fail closed when disabled).
     if service_resp
@@ -1486,7 +1562,15 @@ async fn finish_authenticated_response<W: WalletInterface + 'static>(
     }
 
     // Buffer bounded response, sign, and attach BRC-104 headers.
-    handle_response_signing(service_resp, peer, validated, limits, is_head_request).await
+    handle_response_signing(
+        service_resp,
+        peer,
+        validated,
+        limits,
+        is_head_request,
+        active_req_budget,
+    )
+    .await
 }
 
 async fn resolve_certificate_refusal<W: WalletInterface + Clone + 'static>(
@@ -1658,11 +1742,14 @@ async fn handle_handshake<W: WalletInterface + Clone + 'static>(
     let (body_bytes, body_reservation) = match read_bounded_body(
         &parts.headers,
         body,
-        state.limits.max_handshake_bytes,
-        state.limits.body_read_timeout,
-        &state.limits.buffer_budget,
-        false,
-        false,
+        &BodyReadContext {
+            max_bytes: state.limits.max_handshake_bytes,
+            timeout: state.limits.body_read_timeout,
+            budget: &state.limits.buffer_budget,
+            is_response: false,
+            is_head_response: false,
+            active_req_budget: None,
+        },
     )
     .await
     {
@@ -1745,17 +1832,29 @@ async fn handle_certificate_response_handshake<W: WalletInterface + Clone + 'sta
     peer: &Arc<Peer<W>>,
     certificate_gate: Option<&CertificateGate>,
 ) -> Response<Body> {
-    // GAP G4: ungated empty certificateResponse returns exact TS 400 body.
+    // Cap worst-case ECDSA verification work within a 1 MiB handshake payload.
+    if auth_msg
+        .certificates
+        .as_ref()
+        .is_some_and(|certs| certs.len() > MAX_CERTIFICATES_PER_MESSAGE)
+    {
+        return AuthMiddlewareError::MalformedRequest(
+            "certificateResponse exceeds maximum certificates per message".to_string(),
+        )
+        .into_response();
+    }
+
+    // TS @bsv/auth-express-middleware@2.4.0 parity: ungated empty
+    // certificateResponse returns 400 ERR_CERTIFICATES_REQUIRED.
     if certificate_gate.is_none() && auth_msg.certificates.as_ref().is_none_or(Vec::is_empty) {
         warn!(
             identity_key = %auth_msg.identity_key,
             "certificate-response received with empty certs -- rejecting with 400"
         );
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({"status": "No certificates provided"})),
-        )
-            .into_response();
+        return AuthMiddlewareError::BsvSdk(bsv::auth::AuthError::MissingCertificate(
+            "No certificates were provided.".to_string(),
+        ))
+        .into_response();
     }
 
     if !is_valid_compressed_pubkey_hex(&auth_msg.identity_key) {
@@ -1797,19 +1896,19 @@ async fn handle_certificate_request_handshake<W: WalletInterface + Clone + 'stat
         return err.into_response();
     }
 
-    // Verify that `auth_msg` targets a live, authenticated session owned by
-    // `auth_msg.identity_key` BEFORE extracting `session.peer_nonce` or
-    // touching `transport.try_register_pending(...)`. Otherwise an unauthenticated
-    // caller knowing a victim's `yourNonce` could squat or collide on the
-    // victim's `peer_nonce` pending slot.
-    let session = match auth_msg.your_nonce.as_deref() {
-        Some(yn) if !yn.is_empty() => peer
-            .session_by_identifier(yn)
-            .await
-            .filter(|s| s.session_nonce == yn),
-        _ => peer.session_by_identifier(&auth_msg.identity_key).await,
+    let Some(your_nonce) = auth_msg.your_nonce.as_deref().filter(|yn| !yn.is_empty()) else {
+        return AuthMiddlewareError::MalformedRequest(
+            "missing yourNonce in certificateRequest".to_string(),
+        )
+        .into_response();
     };
-    let Some(session) = session else {
+
+    // Fast-fail unknown or mismatched sessions before invoking wallet crypto.
+    let Some(session) = peer
+        .session_by_identifier(your_nonce)
+        .await
+        .filter(|s| s.session_nonce == your_nonce)
+    else {
         warn!(
             identity_key = %auth_msg.identity_key,
             "rejected certificateRequest for unknown session"
@@ -1834,32 +1933,20 @@ async fn handle_certificate_request_handshake<W: WalletInterface + Clone + 'stat
         .into_response();
     }
 
-    // `bsv-sdk`'s `send_certificate_response_for_session` sets `your_nonce` on
-    // the outgoing `CertificateResponse` to `session.peer_nonce`, so bind the
-    // pending transport slot to the verified session's `peer_nonce`.
-    let session_peer_nonce = (!session.peer_nonce.is_empty()).then_some(session.peer_nonce);
-    let Some(cert_key) = session_peer_nonce
-        .or_else(|| auth_msg.initial_nonce.clone())
-        .or_else(|| auth_msg.nonce.clone())
-        .filter(|k| is_valid_nonce_base64(k))
-    else {
-        return AuthMiddlewareError::MalformedRequest(
-            "certificateRequest missing or invalid correlation nonce".to_string(),
-        )
-        .into_response();
-    };
-
-    let mut pending = match transport.try_register_pending(cert_key) {
-        Ok(reg) => reg,
-        Err(err) => return err.into_response(),
-    };
-
-    if let Err(err) = peer.dispatch_message(auth_msg).await {
+    // Dispatch inside a task-local direct-reply capture scope without
+    // registering a shared `transport.pending` slot. Cryptographic signature
+    // and nonce verification run inside `peer.dispatch_message`, and any
+    // resulting `CertificateResponse` is captured directly for this request,
+    // eliminating unauthenticated pending-slot squatting and session collisions.
+    let (dispatch_result, direct_reply) = transport
+        .capture_direct_reply(peer.dispatch_message(auth_msg))
+        .await;
+    if let Err(err) = dispatch_result {
         warn!(error = %err, "certificateRequest dispatch failed");
         return AuthMiddlewareError::BsvSdk(err).into_response();
     }
 
-    if let Ok(msg) = pending.try_recv() {
+    if let Some(msg) = direct_reply {
         debug!(
             "Certificate-branch signed response ready: identity_key={}",
             msg.identity_key
@@ -2007,30 +2094,29 @@ fn build_general_signed_response(
     }
 
     // The response body is now a buffered `Bytes` payload; remove stale
-    // `transfer-encoding`. Preserve a single syntactically valid RFC 9110
-    // `content-length` when it matches the buffered length or when the
-    // buffered body is empty for HEAD / 204 / 304 responses; otherwise strip
-    // all `content-length` headers (including duplicate or malformed ones).
+    // `transfer-encoding`. Per RFC 9110 §8.6, MUST NOT send `content-length`
+    // on 1xx or `204 No Content` responses. Otherwise preserve a single
+    // syntactically valid `content-length` when it matches the buffered length
+    // or when the buffered body is empty for `HEAD` / `304 Not Modified`;
+    // strip all other (duplicate, malformed, or mismatched) `content-length`
+    // headers.
     parts.headers.remove(header::TRANSFER_ENCODING);
-    let preserve_declared_length = {
-        let mut cl_values = parts.headers.get_all(header::CONTENT_LENGTH).iter();
-        match (cl_values.next(), cl_values.next()) {
-            (Some(val), None) => val
-                .to_str()
-                .ok()
-                .and_then(parse_strict_content_length_value)
-                .is_some_and(|len| {
-                    len == body_bytes.len()
-                        || (body_bytes.is_empty()
-                            && (is_head_request
-                                || matches!(
-                                    parts.status,
-                                    StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
-                                )))
-                }),
-            _ => false,
-        }
-    };
+    let preserve_declared_length =
+        !parts.status.is_informational() && parts.status != StatusCode::NO_CONTENT && {
+            let mut cl_values = parts.headers.get_all(header::CONTENT_LENGTH).iter();
+            match (cl_values.next(), cl_values.next()) {
+                (Some(val), None) => val
+                    .to_str()
+                    .ok()
+                    .and_then(parse_strict_content_length_value)
+                    .is_some_and(|len| {
+                        len == body_bytes.len()
+                            || (body_bytes.is_empty()
+                                && (is_head_request || parts.status == StatusCode::NOT_MODIFIED))
+                    }),
+                _ => false,
+            }
+        };
     if !preserve_declared_length {
         parts.headers.remove(header::CONTENT_LENGTH);
     }
@@ -2114,10 +2200,14 @@ where
     W: WalletInterface + 'static,
 {
     // Account for the transient serialized signing payload inside `BufferBudget`
-    // while `response_payload` is alive during response signing.
+    // while `response_payload` is alive during response signing. On peak-load
+    // exhaustion this intentionally fails fast with an unsigned `503
+    // ERR_AUTH_CAPACITY` rather than allocating another signing buffer past the
+    // configured ceiling.
     let sign_payload_reservation = match (buffer_budget, &budget_reservation) {
         (Some(budget), Some(res)) if !body_bytes.is_empty() => {
-            match budget.try_reserve_transient(body_bytes.len(), res.reserved) {
+            let effective_reserved = res.reserved.max(body_bytes.len());
+            match budget.try_reserve_transient(body_bytes.len(), effective_reserved) {
                 Ok(transient) => Some(transient),
                 Err(err) => return err.into_response(),
             }
@@ -2174,6 +2264,7 @@ async fn handle_response_signing<W>(
     request_headers: &ValidatedAuthHeaders,
     limits: &MiddlewareLimits,
     is_head_request: bool,
+    active_req_budget: Option<&ActiveRequestBudget>,
 ) -> Response<Body>
 where
     W: WalletInterface + 'static,
@@ -2183,11 +2274,14 @@ where
     let (body_bytes, budget_reservation) = match read_bounded_body(
         &parts.headers,
         body,
-        limits.max_response_bytes,
-        limits.body_read_timeout,
-        &limits.buffer_budget,
-        true,
-        is_head_request,
+        &BodyReadContext {
+            max_bytes: limits.max_response_bytes,
+            timeout: limits.body_read_timeout,
+            budget: &limits.buffer_budget,
+            is_response: true,
+            is_head_response: is_head_request,
+            active_req_budget,
+        },
     )
     .await
     {
@@ -2938,11 +3032,14 @@ mod tests {
         let (collected, reservation) = read_bounded_body(
             &HeaderMap::new(),
             Body::from(payload),
-            64 * 1024,
-            Duration::from_secs(5),
-            &budget,
-            false,
-            false,
+            &BodyReadContext {
+                max_bytes: 64 * 1024,
+                timeout: Duration::from_secs(5),
+                budget: &budget,
+                is_response: false,
+                is_head_response: false,
+                active_req_budget: None,
+            },
         )
         .await
         .expect("single-frame body read should succeed");
@@ -2959,6 +3056,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_budget_persists_across_bytes_extraction_and_deduplicates_zero_copy_echo() {
+        let payload_len = 4096;
+        // Tight budget: exactly one payload fits at a time.
+        let budget = BufferBudget::new(payload_len, 16);
+        let payload = Bytes::from(vec![0x5au8; payload_len]);
+        let expected_ptr = payload.as_ptr();
+
+        let mut req_res = budget.empty_reservation();
+        req_res.try_add(payload_len).unwrap();
+        assert_eq!(budget.current.load(Ordering::Acquire), payload_len);
+
+        let (req_body, active_req) = budgeted_request_body(payload, req_res);
+        let active_req = active_req.expect("non-empty request body must produce active tracker");
+
+        // Handler extracts `Bytes`, dropping the request `Body` immediately.
+        let extracted = req_body.collect().await.unwrap().to_bytes();
+        assert_eq!(extracted.len(), payload_len);
+        assert_eq!(extracted.as_ptr(), expected_ptr);
+        assert_eq!(
+            budget.current.load(Ordering::Acquire),
+            payload_len,
+            "P1-5: BufferBudget MUST remain charged while slow handler holds extracted Bytes"
+        );
+
+        // Zero-copy echo: handler returns the extracted `Bytes` directly as the
+        // response body. Even under a tight budget (`max == payload_len`),
+        // response buffering must NOT double-charge.
+        let (echo_bytes, resp_res) = read_bounded_body(
+            &HeaderMap::new(),
+            Body::from(extracted),
+            &BodyReadContext {
+                max_bytes: payload_len,
+                timeout: Duration::from_secs(5),
+                budget: &budget,
+                is_response: true,
+                is_head_response: false,
+                active_req_budget: Some(&active_req),
+            },
+        )
+        .await
+        .expect("zero-copy echo must not double-charge BufferBudget");
+        assert_eq!(echo_bytes.as_ptr(), expected_ptr);
+        assert_eq!(resp_res.reserved, 0);
+        assert_eq!(budget.current.load(Ordering::Acquire), payload_len);
+
+        let resp_body = budgeted_response_body(echo_bytes, resp_res);
+        drop(active_req);
+        assert_eq!(
+            budget.current.load(Ordering::Acquire),
+            payload_len,
+            "echoed response body must keep BufferBudget charged until drained and dropped"
+        );
+
+        let drained = resp_body.collect().await.unwrap().to_bytes();
+        assert_eq!(budget.current.load(Ordering::Acquire), payload_len);
+        drop(drained);
+        assert_eq!(budget.current.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn content_length_strict_rfc9110_and_head_response_handling() {
         let budget = BufferBudget::new(1024 * 1024, 16);
 
@@ -2968,11 +3126,14 @@ mod tests {
         let err = read_bounded_body(
             &plus_cl,
             Body::from("hello"),
-            1024,
-            Duration::from_secs(5),
-            &budget,
-            false,
-            false,
+            &BodyReadContext {
+                max_bytes: 1024,
+                timeout: Duration::from_secs(5),
+                budget: &budget,
+                is_response: false,
+                is_head_response: false,
+                active_req_budget: None,
+            },
         )
         .await
         .expect_err("Content-Length: +5 must be rejected");
@@ -2988,11 +3149,14 @@ mod tests {
         let err = read_bounded_body(
             &both_cl_te,
             Body::from("hello"),
-            1024,
-            Duration::from_secs(5),
-            &budget,
-            false,
-            false,
+            &BodyReadContext {
+                max_bytes: 1024,
+                timeout: Duration::from_secs(5),
+                budget: &budget,
+                is_response: false,
+                is_head_response: false,
+                active_req_budget: None,
+            },
         )
         .await
         .expect_err("Content-Length + Transfer-Encoding must be rejected");
@@ -3005,11 +3169,14 @@ mod tests {
         let (head_bytes, head_res) = read_bounded_body(
             &head_headers,
             Body::empty(),
-            1024,
-            Duration::from_secs(5),
-            &budget,
-            true,
-            true,
+            &BodyReadContext {
+                max_bytes: 1024,
+                timeout: Duration::from_secs(5),
+                budget: &budget,
+                is_response: true,
+                is_head_response: true,
+                active_req_budget: None,
+            },
         )
         .await
         .expect("HEAD response with large declared Content-Length and empty body must succeed");
@@ -3020,11 +3187,14 @@ mod tests {
         let err = read_bounded_body(
             &head_headers,
             Body::empty(),
-            1024,
-            Duration::from_secs(5),
-            &budget,
-            true,
-            false,
+            &BodyReadContext {
+                max_bytes: 1024,
+                timeout: Duration::from_secs(5),
+                budget: &budget,
+                is_response: true,
+                is_head_response: false,
+                active_req_budget: None,
+            },
         )
         .await
         .expect_err("GET response with Content-Length > max_response_bytes must fail");
@@ -3117,6 +3287,52 @@ mod tests {
         assert_eq!(
             built_head.headers().get(header::CONTENT_LENGTH).unwrap(),
             "10485760"
+        );
+
+        // P1-4 (RFC 9110 §8.6): 204 No Content MUST NOT emit Content-Length
+        // (even Content-Length: 0), while 304 Not Modified preserves it.
+        for cl_val in ["0", "42"] {
+            let mut resp_204 = Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Body::empty())
+                .unwrap();
+            resp_204
+                .headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from_static(cl_val));
+            let (parts_204, _) = resp_204.into_parts();
+            let built_204 = build_general_signed_response(
+                parts_204,
+                Bytes::new(),
+                None,
+                &signed,
+                &req_headers,
+                false,
+            );
+            assert!(
+                built_204.headers().get(header::CONTENT_LENGTH).is_none(),
+                "204 No Content must strip Content-Length: {cl_val}"
+            );
+        }
+
+        let mut resp_304 = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .body(Body::empty())
+            .unwrap();
+        resp_304
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("4096"));
+        let (parts_304, _) = resp_304.into_parts();
+        let built_304 = build_general_signed_response(
+            parts_304,
+            Bytes::new(),
+            None,
+            &signed,
+            &req_headers,
+            false,
+        );
+        assert_eq!(
+            built_304.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "4096"
         );
     }
 
@@ -3225,15 +3441,15 @@ mod tests {
         let transport3 = Arc::new(AxumTransport::new());
         let peer3 = Arc::new(Peer::new(MockWallet, transport3.clone()));
         let layer3 = AuthLayer::new(peer3.clone(), transport3.clone(), false).expect("plain layer");
-        let state3_weak = Arc::downgrade(&layer3.state);
+        let plain_layer_weak = Arc::downgrade(&layer3.state);
         assert!(layer3.state.session_pruner.is_some());
         drop(layer3);
         for _ in 0..10 {
-            if state3_weak.strong_count() == 0 {
+            if plain_layer_weak.strong_count() == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(state3_weak.strong_count(), 0);
+        assert_eq!(plain_layer_weak.strong_count(), 0);
     }
 }

@@ -45,6 +45,20 @@ const PENDING_SHRINK_HYSTERESIS: usize = 4;
 /// rather than pinned for the full 30-second timeout.
 const LEGACY_SWEEPER_MAX_POLL: Duration = Duration::from_millis(50);
 
+/// Monotonic transport instance ID generator for isolating task-local direct
+/// reply capture across distinct [`AxumTransport`] instances.
+static NEXT_TRANSPORT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Per-request reply slot scoped to a single task via [`tokio::task_local!`].
+struct DirectReplyTarget {
+    transport_id: u64,
+    slot: Mutex<Option<AuthMessage>>,
+}
+
+tokio::task_local! {
+    static DIRECT_REPLY_TARGET: DirectReplyTarget;
+}
+
 /// Internal entry stored in the pending map.
 struct PendingEntry {
     id: u64,
@@ -186,6 +200,8 @@ impl Drop for PendingRegistration {
 /// per-request message correlation. The `subscribe()` method returns an `mpsc`
 /// receiver for the `Peer` to consume incoming messages.
 pub struct AxumTransport {
+    /// Unique transport instance identifier for task-local direct-reply isolation.
+    instance_id: u64,
     /// Pending response senders and legacy sweeper lifecycle state.
     pending: PendingMap,
     /// Monotonic registration ID generator preventing ABA removal races.
@@ -256,6 +272,7 @@ impl AxumTransport {
     pub fn with_limits(pending_timeout: Duration, max_pending: usize) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         Self {
+            instance_id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
             pending: Arc::new(Mutex::new(PendingState {
                 entries: HashMap::new(),
                 sweeper_active: false,
@@ -455,6 +472,32 @@ impl AxumTransport {
         rx
     }
 
+    /// Execute `fut` within a task-local direct-reply capture scope bound to
+    /// this [`AxumTransport`] instance.
+    ///
+    /// Used by synchronous `certificateRequest` dispatch so the server's
+    /// `CertificateResponse` reply is captured directly without pre-registering
+    /// a shared nonce slot in `self.pending` before cryptographic verification
+    /// completes. Unauthenticated or forged `certificateRequest` traffic can
+    /// never squat or collide on a victim session's `peer_nonce` slot.
+    pub(crate) async fn capture_direct_reply<F, T>(&self, fut: F) -> (T, Option<AuthMessage>)
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let target = DirectReplyTarget {
+            transport_id: self.instance_id,
+            slot: Mutex::new(None),
+        };
+        DIRECT_REPLY_TARGET
+            .scope(target, async move {
+                let output = fut.await;
+                let reply = DIRECT_REPLY_TARGET
+                    .with(|t| t.slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+                (output, reply)
+            })
+            .await
+    }
+
     /// Feed an incoming auth message to the Peer's subscription channel with
     /// bounded backpressure timeout.
     ///
@@ -478,6 +521,29 @@ impl AxumTransport {
 #[async_trait]
 impl Transport for AxumTransport {
     async fn send(&self, message: AuthMessage) -> Result<(), AuthError> {
+        // If this task is inside a `capture_direct_reply` scope for this
+        // transport instance, deliver the reply directly to the caller without
+        // touching the shared `pending` map.
+        let mut message = Some(message);
+        let delivered_directly = DIRECT_REPLY_TARGET
+            .try_with(|target| {
+                if target.transport_id == self.instance_id {
+                    let mut slot = target.slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = message.take();
+                        return true;
+                    }
+                }
+                false
+            })
+            .unwrap_or(false);
+        if delivered_directly {
+            return Ok(());
+        }
+        let Some(message) = message else {
+            return Ok(());
+        };
+
         // The Peer sets your_nonce on outgoing messages to correlate with the
         // original request nonce. Fall back to initial_nonce if your_nonce is absent.
         let key = message

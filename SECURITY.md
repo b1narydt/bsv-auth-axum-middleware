@@ -45,23 +45,37 @@ authentication on Axum routers:
     incremental global memory accounting (`max_total_buffered_bytes`),
     per-request/handshake/response size caps, read timeouts (`body_read_timeout`),
     and a concurrent body-reader cap (`max_concurrent_body_reads`).
-  - Buffered response payloads transfer their `BufferBudget` reservation into
-    `Bytes::from_owner` so slow clients or Hyper write queues continue to count
-    against `max_total_buffered_bytes` until every response buffer reference is
-    actually dropped. Request bodies release their reservation once consumed or
-    dropped by the handler, and transient multi-frame flatten and signing
-    payload allocations are also accounted against the global budget.
+  - Buffered request and response payloads both transfer their `BufferBudget`
+    reservation into `Bytes::from_owner` so slow handlers holding extracted
+    request `Bytes` and slow clients or Hyper write queues holding signed
+    response `Bytes` continue to count against `max_total_buffered_bytes` until
+    every buffer reference is dropped. Zero-copy echo handlers
+    (`|body: Bytes| async move { body }`) deduplicate the shared backing
+    reservation so the same allocation is not double-charged. Transient
+    multi-frame flatten, verification (body + bound header/URI metadata), and
+    response-signing preimage allocations are also accounted against the global
+    budget; if the signing preimage cannot be reserved at peak saturation, the
+    middleware fails fast with an unsigned `503 ERR_AUTH_CAPACITY` rather than
+    exceeding `max_total_buffered_bytes`.
   - Untrusted `Content-Length` headers are parsed strictly per RFC 9110
     (`1*DIGIT`), rejected when combined with `Transfer-Encoding` on requests,
     and never pre-reserved against the global buffer budget; oversized declared
     lengths are rejected immediately with `413` + `Connection: close` (except
-    empty `HEAD` responses, which preserve valid declared lengths).
+    empty `HEAD` and `304 Not Modified` responses, which preserve valid declared
+    lengths; `1xx` and `204 No Content` responses always strip `Content-Length`
+    per RFC 9110 §8.6).
   - Early request/handshake body-read rejections emit `Connection: close` so
     HTTP/1.1 peers do not desynchronize on unread request bytes.
   - Handshake pending-response slots are bounded (`MAX_PENDING_RESPONSES`),
     reject duplicate in-flight nonces, and release via RAII on error or drop.
-  - Certificate waiter slots are bounded (`max_certificate_waiters`) and cleaned
-    up via RAII on commit, rejection, timeout, cancellation, or session prune.
+    `certificateRequest` handshakes use task-local direct-reply capture instead
+    of registering a shared pending slot, eliminating unauthenticated
+    pending-slot squatting.
+  - Certificate batches in `certificateResponse` messages are capped at
+    `MAX_CERTIFICATES_PER_MESSAGE` (`64`) before ECDSA verification to bound
+    worst-case CPU work per handshake. Certificate waiter slots are bounded
+    (`max_certificate_waiters`) and cleaned up via RAII on commit, rejection,
+    timeout, cancellation, or session prune.
   - Standalone layers configure `SessionManager` with
     `DEFAULT_STANDALONE_SEEN_NONCE_CAP` (`4_096`), bounding active-session
     replay tracking memory even at full session capacity.
@@ -74,6 +88,7 @@ authentication on Axum routers:
     `content-length` headers are stripped before attaching authoritative
     middleware headers; duplicate, non-UTF-8, or control-character-tainted bound
     response headers fail closed with a sanitized `500 ERR_RESPONSE_SIGNING_FAILED`.
+  - All JSON middleware error responses include `X-Content-Type-Options: nosniff`.
 - **No secret leakage:** `Debug` implementations on `AuthMiddlewareConfig`,
   `AuthLayer`, `AuthService`, `AxumTransport`, `CertificateGate`, and
   `Authenticated` redact raw keys, payloads, and certificate contents; internal

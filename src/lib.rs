@@ -15,8 +15,9 @@ pub mod transport;
 pub use certificate::{
     certificate_listener_task, validate_certificate, CertRejectReason, CertificateGate,
     CertificateValidationPolicy, CERTIFICATE_OBSERVER_CALLBACK_TIMEOUT,
-    CERTIFICATE_OBSERVER_EVENT_CAPACITY, DEFAULT_MAX_CERTIFICATE_WAITERS, MAX_GATE_SESSIONS,
-    MAX_REJECTION_REASON_BYTES, MAX_SESSION_REJECTIONS,
+    CERTIFICATE_OBSERVER_EVENT_CAPACITY, DEFAULT_MAX_CERTIFICATE_WAITERS,
+    MAX_CERTIFICATES_PER_MESSAGE, MAX_GATE_SESSIONS, MAX_REJECTION_REASON_BYTES,
+    MAX_SESSION_REJECTIONS,
 };
 pub use config::{
     AuthMiddlewareConfig, AuthMiddlewareConfigBuilder, CertificateAuthorizationDecision,

@@ -1232,3 +1232,497 @@ async fn p1_8_head_response_preserves_large_content_length_and_signs_cleanly() {
         "HEAD response must carry BRC-104 signature"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Round 3 P1-1: Forged victim-identity certificateRequest never touches pending
+// and valid certificateRequest captures direct reply without shared pending slot
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn r3_p1_1_forged_victim_identity_cert_request_never_squats_pending_and_valid_succeeds() {
+    let server_key = PrivateKey::from_random().unwrap();
+    let server_wallet = MockWallet::new(server_key);
+    let transport = Arc::new(AxumTransport::new());
+    let peer = Arc::new(Peer::new(server_wallet.clone(), transport.clone()));
+
+    let config = AuthMiddlewareConfigBuilder::new()
+        .wallet(server_wallet)
+        .build()
+        .unwrap();
+    let layer = AuthLayer::from_config(config, peer, transport.clone())
+        .await
+        .unwrap();
+    let app = Router::new()
+        .route("/ping", get(|| async { "pong" }))
+        .layer(layer);
+
+    let victim_key = PrivateKey::from_random().unwrap();
+    let victim_id = victim_key.to_public_key().to_der_hex();
+    let victim_wallet = ProtoWallet::new(victim_key);
+    let (server_key_hex, victim_server_nonce) = handshake(&app, &victim_id, &make_nonce(101)).await;
+    assert_eq!(transport.pending_len(), 0);
+
+    // Attacker impersonates victim's exact identityKey + yourNonce with a
+    // syntactically valid DER signature produced by attacker's key.
+    let attacker_wallet = ProtoWallet::new(PrivateKey::from_random().unwrap());
+    let forged_sig = attacker_wallet
+        .create_signature(
+            CreateSignatureArgs {
+                protocol_id: Protocol {
+                    security_level: 2,
+                    protocol: "auth message signature".to_string(),
+                },
+                key_id: "forged".to_string(),
+                counterparty: Counterparty {
+                    counterparty_type: CounterpartyType::Anyone,
+                    public_key: None,
+                },
+                data: Some(b"forged".to_vec()),
+                hash_to_directly_sign: None,
+                privileged: false,
+                privileged_reason: None,
+                seek_permission: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let forged_req = serde_json::json!({
+        "version": "0.1",
+        "messageType": "certificateRequest",
+        "identityKey": victim_id,
+        "nonce": make_nonce(102),
+        "yourNonce": victim_server_nonce,
+        "requestedCertificates": { "certifiers": [server_key_hex], "types": {} },
+        "signature": forged_sig.signature,
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/.well-known/auth")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&forged_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resp.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        transport.pending_len(),
+        0,
+        "forged victim-identity certificateRequest must never allocate a pending slot"
+    );
+
+    // Now the legitimate victim sends a validly signed certificateRequest with
+    // a non-empty certifier list so the server sends a signed certificateResponse
+    // via task-local direct-reply capture.
+    let mut requested = RequestedCertificateSet::default();
+    requested.certifiers.push(server_key_hex.clone());
+    let req_nonce = make_nonce(103);
+    let server_pk = PublicKey::from_string(&server_key_hex).unwrap();
+    let valid_sig = victim_wallet
+        .create_signature(
+            CreateSignatureArgs {
+                protocol_id: Protocol {
+                    security_level: 2,
+                    protocol: "auth message signature".to_string(),
+                },
+                key_id: format!("{req_nonce} {victim_server_nonce}"),
+                counterparty: Counterparty {
+                    counterparty_type: CounterpartyType::Other,
+                    public_key: Some(server_pk),
+                },
+                data: Some(serde_json::to_vec(&requested).unwrap()),
+                hash_to_directly_sign: None,
+                privileged: false,
+                privileged_reason: None,
+                seek_permission: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let valid_req = serde_json::json!({
+        "version": "0.1",
+        "messageType": "certificateRequest",
+        "identityKey": victim_id,
+        "nonce": req_nonce,
+        "yourNonce": victim_server_nonce,
+        "requestedCertificates": requested,
+        "signature": valid_sig.signature,
+    });
+    let valid_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/.well-known/auth")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&valid_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_resp.status(), StatusCode::OK);
+    assert_eq!(
+        valid_resp
+            .headers()
+            .get("x-bsv-auth-message-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("certificateResponse"),
+        "valid certificateRequest must capture signed certificateResponse directly"
+    );
+    assert!(valid_resp.headers().get("x-bsv-auth-signature").is_some());
+    assert_eq!(transport.pending_len(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 P1-2: InvalidNonce returns 401 ERR_AUTH_FAILED over HTTP
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn r3_p1_2_invalid_nonce_returns_401_err_auth_failed_for_authfetch_recovery() {
+    let server_key = PrivateKey::from_random().unwrap();
+    let server_wallet = MockWallet::new(server_key);
+    let config = AuthMiddlewareConfigBuilder::new()
+        .wallet(server_wallet)
+        .build()
+        .unwrap();
+    let layer = AuthLayer::from_config_standalone(config).await.unwrap();
+    let app = Router::new()
+        .route("/ping", get(|| async { "pong" }))
+        .layer(layer);
+
+    let client_key = PrivateKey::from_random().unwrap();
+    let client_id = client_key.to_public_key().to_der_hex();
+    let client_wallet = ProtoWallet::new(client_key);
+    let (server_key_hex, _real_server_nonce) = handshake(&app, &client_id, &make_nonce(110)).await;
+
+    // Send a general authenticated request with a syntactically valid 32-byte
+    // base64 yourNonce that was NOT issued by the server wallet.
+    let bogus_server_nonce = make_nonce(111);
+    let req = sign_request(
+        &client_wallet,
+        &server_key_hex,
+        &client_id,
+        &make_nonce(112),
+        &bogus_server_nonce,
+        &[112u8; 32],
+        "GET",
+        "/ping",
+        b"",
+    )
+    .await;
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "InvalidNonce must map to 401 so AuthFetch drops stale sessions and re-handshakes"
+    );
+    assert_eq!(
+        resp.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["code"], "ERR_AUTH_FAILED");
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 P1-4: 204 No Content must strip Content-Length per RFC 9110 §8.6
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn r3_p1_4_no_content_204_strips_content_length_and_signs_cleanly() {
+    use axum::http::header;
+    use axum::response::Response;
+    use tower::Layer;
+
+    let server_key = PrivateKey::from_random().unwrap();
+    let server_wallet = MockWallet::new(server_key);
+    let config = AuthMiddlewareConfigBuilder::new()
+        .wallet(server_wallet)
+        .build()
+        .unwrap();
+    let layer = AuthLayer::from_config_standalone(config).await.unwrap();
+    let inner_router = Router::new().route(
+        "/empty",
+        get(|| async {
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(header::CONTENT_LENGTH, "0")
+                .body(Body::empty())
+                .unwrap()
+        }),
+    );
+    // Wrap the router with AuthLayer directly so we inspect the exact response
+    // headers emitted by AuthService (Axum's Router::layer places layers inside
+    // RouteFuture, which re-injects Content-Length: 0 on top-level responses
+    // before Hyper strips it on the HTTP/1.1 wire).
+    let app = layer.layer(inner_router);
+
+    let client_key = PrivateKey::from_random().unwrap();
+    let client_id = client_key.to_public_key().to_der_hex();
+    let client_wallet = ProtoWallet::new(client_key);
+
+    let hs_body = serde_json::json!({
+        "version": "0.1",
+        "messageType": "initialRequest",
+        "identityKey": client_id,
+        "initialNonce": make_nonce(120),
+        "requestedCertificates": { "certifiers": [], "types": {} }
+    });
+    let hs_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/.well-known/auth")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&hs_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hs_resp.status(), StatusCode::OK);
+    let hs_bytes = to_bytes(hs_resp.into_body(), usize::MAX).await.unwrap();
+    let hs_json: Value = serde_json::from_slice(&hs_bytes).unwrap();
+    let server_key_hex = hs_json["identityKey"].as_str().unwrap().to_string();
+    let server_nonce = hs_json["initialNonce"]
+        .as_str()
+        .or_else(|| hs_json["nonce"].as_str())
+        .unwrap()
+        .to_string();
+
+    let req = sign_request(
+        &client_wallet,
+        &server_key_hex,
+        &client_id,
+        &make_nonce(121),
+        &server_nonce,
+        &[121u8; 32],
+        "GET",
+        "/empty",
+        b"",
+    )
+    .await;
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        resp.headers().get(header::CONTENT_LENGTH).is_none(),
+        "RFC 9110 §8.6 prohibits Content-Length on 204 No Content responses"
+    );
+    assert!(
+        resp.headers().get("x-bsv-auth-signature").is_some(),
+        "204 No Content response must still carry BRC-104 signature"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 P1-5: Request BufferBudget persists across handler Bytes extraction
+// and deduplicates zero-copy echo handlers
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn r3_p1_5_slow_handler_holds_request_budget_and_zero_copy_echo_deduplicates() {
+    let server_key = PrivateKey::from_random().unwrap();
+    let server_wallet = MockWallet::new(server_key);
+
+    // Budget = 48 KiB; single payload = 20 KiB.
+    // A single request/response peaks at ~40 KiB (20 KiB body + ~20 KiB
+    // transient verification or signing preimage). Two simultaneous 20 KiB
+    // requests (or an echo that double-charged request + response + signing
+    // preimage = 60 KiB) exceed 48 KiB and trigger 503.
+    let budget = 48 * 1024;
+    let payload_len = 20 * 1024;
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let entered_h = Arc::clone(&entered);
+    let release_h = Arc::clone(&release);
+
+    let config = AuthMiddlewareConfigBuilder::new()
+        .wallet(server_wallet)
+        .max_request_bytes(budget)
+        .max_handshake_bytes(budget)
+        .max_response_bytes(budget)
+        .max_total_buffered_bytes(budget)
+        .build()
+        .unwrap();
+    let layer = AuthLayer::from_config_standalone(config).await.unwrap();
+    let app = Router::new()
+        .route(
+            "/slow",
+            post(move |body: Bytes| {
+                let entered = Arc::clone(&entered_h);
+                let release = Arc::clone(&release_h);
+                async move {
+                    // Hold `body` across an async wait after extraction has
+                    // already dropped the Axum `Body` wrapper.
+                    entered.notify_one();
+                    release.notified().await;
+                    format!("len={}", body.len())
+                }
+            }),
+        )
+        .route("/echo", post(|body: Bytes| async move { body }))
+        .layer(layer);
+
+    let client_key = PrivateKey::from_random().unwrap();
+    let client_id = client_key.to_public_key().to_der_hex();
+    let client_wallet = ProtoWallet::new(client_key);
+    let (server_key_hex, server_nonce) = handshake(&app, &client_id, &make_nonce(130)).await;
+
+    let payload = vec![b'z'; payload_len];
+    let req1 = sign_request(
+        &client_wallet,
+        &server_key_hex,
+        &client_id,
+        &make_nonce(131),
+        &server_nonce,
+        &[131u8; 32],
+        "POST",
+        "/slow",
+        &payload,
+    )
+    .await;
+    let app_bg = app.clone();
+    let slow_task = tokio::spawn(async move { app_bg.oneshot(req1).await.unwrap() });
+    entered.notified().await;
+
+    // While slow handler holds the 20 KiB `Bytes` (budget remaining: 12 KiB),
+    // a concurrent 20 KiB request must hit 503 ERR_AUTH_CAPACITY.
+    let req2 = sign_request(
+        &client_wallet,
+        &server_key_hex,
+        &client_id,
+        &make_nonce(132),
+        &server_nonce,
+        &[132u8; 32],
+        "POST",
+        "/echo",
+        &payload,
+    )
+    .await;
+    let resp2 = app.clone().oneshot(req2).await.unwrap();
+    assert_eq!(
+        resp2.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "concurrent request must fail with 503 while slow handler holds extracted request Bytes"
+    );
+
+    // Release slow handler and drain its response so the budget returns to 0.
+    release.notify_one();
+    let resp1 = slow_task.await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let resp1_body = to_bytes(resp1.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(resp1_body.as_ref(), format!("len={payload_len}").as_bytes());
+
+    // Now test zero-copy echo on a payload > budget / 2 (20 KiB in a 32 KiB
+    // budget): would exceed 32 KiB if request + response double-charged, so
+    // 200 OK proves zero-copy deduplication works end-to-end.
+    let echo_req = sign_request(
+        &client_wallet,
+        &server_key_hex,
+        &client_id,
+        &make_nonce(133),
+        &server_nonce,
+        &[133u8; 32],
+        "POST",
+        "/echo",
+        &payload,
+    )
+    .await;
+    let echo_resp = app.oneshot(echo_req).await.unwrap();
+    assert_eq!(
+        echo_resp.status(),
+        StatusCode::OK,
+        "zero-copy echo handler must not double-charge BufferBudget"
+    );
+    let echo_body = to_bytes(echo_resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(echo_body.len(), payload_len);
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 P2-3: certificateResponse with > MAX_CERTIFICATES_PER_MESSAGE fails
+// fast with 400 ERR_AUTH_MALFORMED
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn r3_p2_3_certificate_response_exceeding_max_count_fails_fast_with_400() {
+    use bsv_auth_axum_middleware::MAX_CERTIFICATES_PER_MESSAGE;
+
+    let server_key = PrivateKey::from_random().unwrap();
+    let server_wallet = MockWallet::new(server_key);
+    let config = AuthMiddlewareConfigBuilder::new()
+        .wallet(server_wallet)
+        .build()
+        .unwrap();
+    let layer = AuthLayer::from_config_standalone(config).await.unwrap();
+    let app = Router::new()
+        .route("/ping", get(|| async { "pong" }))
+        .layer(layer);
+
+    let client_key = PrivateKey::from_random().unwrap();
+    let client_pub = client_key.to_public_key();
+    let client_id = client_pub.to_der_hex();
+    let certifier_wallet = ProtoWallet::new(PrivateKey::from_random().unwrap());
+    let cert_type = [7u8; 32];
+    let master = MasterCertificate::issue_certificate_for_subject(
+        &CertificateType(cert_type),
+        &client_pub,
+        IndexMap::new(),
+        &certifier_wallet,
+        bsv::auth::certificates::master::default_get_revocation_outpoint,
+        None,
+    )
+    .await
+    .unwrap();
+    let sample = VerifiableCertificate::new(master.certificate, IndexMap::new());
+    let oversized_certs = vec![sample; MAX_CERTIFICATES_PER_MESSAGE + 1];
+
+    let (_, server_nonce) = handshake(&app, &client_id, &make_nonce(140)).await;
+    let msg = serde_json::json!({
+        "version": "0.1",
+        "messageType": "certificateResponse",
+        "identityKey": client_id,
+        "nonce": make_nonce(141),
+        "yourNonce": server_nonce,
+        "certificates": oversized_certs,
+        "signature": [0x30u8, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/.well-known/auth")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&msg).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        resp.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["code"], "ERR_AUTH_MALFORMED");
+}

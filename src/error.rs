@@ -105,20 +105,26 @@ fn map_bsv_sdk_error(
         ),
         bsv::auth::AuthError::AuthFailed(_)
         | bsv::auth::AuthError::InvalidSignature(_)
-        | bsv::auth::AuthError::ReplayDetected(_) => (
+        | bsv::auth::AuthError::InvalidNonce(_)
+        | bsv::auth::AuthError::ReplayDetected(_)
+        | bsv::auth::AuthError::Wallet(
+            bsv::wallet::WalletError::InvalidSignature | bsv::wallet::WalletError::InvalidHmac,
+        ) => (
             StatusCode::UNAUTHORIZED,
             "ERR_AUTH_FAILED",
             "Authentication failed",
         ),
-        bsv::auth::AuthError::InvalidMessage(_)
-        | bsv::auth::AuthError::InvalidNonce(_)
-        | bsv::auth::AuthError::SerializationError(_) => (
+        bsv::auth::AuthError::InvalidMessage(_) | bsv::auth::AuthError::SerializationError(_) => (
             StatusCode::BAD_REQUEST,
             "ERR_AUTH_MALFORMED",
             "Malformed authentication message",
         ),
-        bsv::auth::AuthError::CertificateValidation(_)
-        | bsv::auth::AuthError::MissingCertificate(_) => (
+        bsv::auth::AuthError::MissingCertificate(_) => (
+            StatusCode::BAD_REQUEST,
+            "ERR_CERTIFICATES_REQUIRED",
+            "No certificates were provided.",
+        ),
+        bsv::auth::AuthError::CertificateValidation(_) => (
             StatusCode::FORBIDDEN,
             "ERR_CERTIFICATE_REJECTED",
             "Certificate validation failed",
@@ -136,6 +142,15 @@ fn map_bsv_sdk_error(
     }
 }
 
+fn with_nosniff(mut resp: axum::response::Response) -> axum::response::Response {
+    use axum::http::{header, HeaderValue};
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
 fn sanitized_error_response(
     status: axum::http::StatusCode,
     code: &'static str,
@@ -151,15 +166,17 @@ fn sanitized_error_response(
         "returning sanitized authentication error response"
     );
 
-    (
-        status,
-        axum::Json(serde_json::json!({
-            "status": "error",
-            "code": code,
-            "description": description,
-        })),
+    with_nosniff(
+        (
+            status,
+            axum::Json(serde_json::json!({
+                "status": "error",
+                "code": code,
+                "description": description,
+            })),
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
 impl axum::response::IntoResponse for AuthMiddlewareError {
@@ -168,58 +185,68 @@ impl axum::response::IntoResponse for AuthMiddlewareError {
         use axum::http::{header, HeaderValue, StatusCode};
 
         match &self {
-            Self::Unauthorized => (
-                StatusCode::UNAUTHORIZED,
-                axum::Json(serde_json::json!({
-                    "status": "error",
-                    "code": "UNAUTHORIZED",
-                    "message": "Mutual-authentication failed!",
-                })),
-            )
-                .into_response(),
-            Self::CertificateTimeout => (
-                StatusCode::REQUEST_TIMEOUT,
-                axum::Json(serde_json::json!({
-                    "status": "error",
-                    "code": "CERTIFICATE_TIMEOUT",
-                    "message": "Certificate request timed out",
-                })),
-            )
-                .into_response(),
-            Self::CertificateRejected(reason) => (
-                StatusCode::FORBIDDEN,
-                axum::Json(serde_json::json!({
-                    "status": "error",
-                    "code": "ERR_CERTIFICATE_REJECTED",
-                    "description": reason,
-                })),
-            )
-                .into_response(),
+            Self::Unauthorized => with_nosniff(
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(serde_json::json!({
+                        "status": "error",
+                        "code": "UNAUTHORIZED",
+                        "message": "Mutual-authentication failed!",
+                    })),
+                )
+                    .into_response(),
+            ),
+            Self::CertificateTimeout => with_nosniff(
+                (
+                    StatusCode::REQUEST_TIMEOUT,
+                    axum::Json(serde_json::json!({
+                        "status": "error",
+                        "code": "CERTIFICATE_TIMEOUT",
+                        "message": "Certificate request timed out",
+                    })),
+                )
+                    .into_response(),
+            ),
+            Self::CertificateRejected(reason) => with_nosniff(
+                (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({
+                        "status": "error",
+                        "code": "ERR_CERTIFICATE_REJECTED",
+                        "description": reason,
+                    })),
+                )
+                    .into_response(),
+            ),
             Self::ResponseSigningFailed(reason) => {
                 tracing::error!(
                     error = %reason,
                     "returning sanitized response signing failure"
                 );
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    axum::Json(serde_json::json!({
-                        "status": "error",
-                        "code": "ERR_RESPONSE_SIGNING_FAILED",
-                        "description": "Failed to sign response",
-                    })),
+                with_nosniff(
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({
+                            "status": "error",
+                            "code": "ERR_RESPONSE_SIGNING_FAILED",
+                            "description": "Failed to sign response",
+                        })),
+                    )
+                        .into_response(),
                 )
-                    .into_response()
             }
             Self::MethodNotAllowed => {
-                let mut resp = (
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    axum::Json(serde_json::json!({
-                        "status": "error",
-                        "code": "ERR_METHOD_NOT_ALLOWED",
-                        "description": "Method not allowed; use POST",
-                    })),
-                )
-                    .into_response();
+                let mut resp = with_nosniff(
+                    (
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        axum::Json(serde_json::json!({
+                            "status": "error",
+                            "code": "ERR_METHOD_NOT_ALLOWED",
+                            "description": "Method not allowed; use POST",
+                        })),
+                    )
+                        .into_response(),
+                );
                 resp.headers_mut()
                     .insert(header::ALLOW, HeaderValue::from_static("POST"));
                 resp
@@ -541,11 +568,68 @@ mod tests {
         let err = AuthMiddlewareError::Payload("invalid bytes".to_string());
         let resp = err.into_response();
         assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
         assert_eq!(json["status"], "error");
         assert_eq!(json["code"], "ERR_PAYLOAD");
         assert_eq!(json["description"], "Invalid authentication payload");
+    }
+
+    #[tokio::test]
+    async fn test_invalid_nonce_maps_to_401_for_authfetch_rehandshake() {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse;
+
+        let resp = AuthMiddlewareError::BsvSdk(bsv::auth::AuthError::InvalidNonce(
+            "stale server nonce".to_string(),
+        ))
+        .into_response();
+        assert_eq!(resp.status(), http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get(http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "error");
+        assert_eq!(json["code"], "ERR_AUTH_FAILED");
+        assert_eq!(json["description"], "Authentication failed");
+    }
+
+    #[tokio::test]
+    async fn test_missing_certificate_maps_to_400_err_certificates_required() {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse;
+
+        let resp = AuthMiddlewareError::BsvSdk(bsv::auth::AuthError::MissingCertificate(
+            "empty".to_string(),
+        ))
+        .into_response();
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(http::header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "status": "error",
+                "code": "ERR_CERTIFICATES_REQUIRED",
+                "description": "No certificates were provided.",
+            })
+        );
     }
 }

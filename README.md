@@ -379,11 +379,35 @@ explicit `4xx`/`5xx` HTTP error responses.
 
 ## Wire Compatibility
 
-This crate maintains wire compatibility with `@bsv/auth-express-middleware` and
-`bsv-auth-actix-middleware` for BRC-103/104/118, including ICU root
-`localeCompare` header sorting, `multipart/form-data` boundary preservation,
-`x-bsv-auth-message-type` and `x-bsv-auth-requested-certificates` headers,
-signed `413 ERR_RESPONSE_TOO_LARGE`, and the TS-parity JSON error envelopes.
+This crate maintains wire compatibility with `@bsv/auth-express-middleware`
+(`2.4.0`) and `bsv-auth-actix-middleware` for BRC-103/104/118, including ICU
+root `localeCompare` header sorting, `multipart/form-data` boundary
+preservation, `x-bsv-auth-message-type` and `x-bsv-auth-requested-certificates`
+headers, `401 ERR_AUTH_FAILED` on invalid nonces (so `AuthFetch` drops stale
+sessions and re-handshakes), `400 ERR_CERTIFICATES_REQUIRED` on empty
+`certificateResponse` / missing certificates, signed `413 ERR_RESPONSE_TOO_LARGE`,
+RFC 9110 §8.6 `Content-Length` stripping on `1xx`/`204 No Content`, and
+`X-Content-Type-Options: nosniff` on JSON error envelopes.
+
+### Scope & Intentional Parity Notes
+
+- **Auth-only scope:** Like `@bsv/auth-express-middleware`, this crate
+  implements BRC-103/104/118 mutual authentication only (it does not bundle
+  BRC-105 payment middleware, though it preserves `multipart/form-data`
+  boundaries and signs `402` responses carrying `x-bsv-payment*` headers).
+- **Nonce length & handshake correlation:** Base64 nonce syntax accepts
+  `16..=128` decoded bytes (for interoperability with SDK/conformance fixtures)
+  and correlates `initialRequest` / `certificateRequest` handshakes via
+  `initialNonce` / `yourNonce` rather than an optional `x-bsv-auth-request-id`
+  fallback.
+- **Process-local gate & Rust-native primitives:** Certificate admission uses
+  the process-local `CertificateGate` (rather than a distributed
+  `CertificateApprovalStore`), streaming/SSE opt-out uses the two-sided
+  `ApplicationManagedResponse` extension, and observability integrates with the
+  `tracing` ecosystem (rather than bundling an OpenTelemetry exporter).
+- **Certificate batch cap:** `certificateResponse` messages are capped at
+  `MAX_CERTIFICATES_PER_MESSAGE` (`64`) certificates per message to bound
+  worst-case ECDSA verification work per handshake.
 
 This source uses maintained `bsv-sdk` 0.8.1 at the revision pinned in
 `Cargo.toml` via `[patch.crates-io]`.

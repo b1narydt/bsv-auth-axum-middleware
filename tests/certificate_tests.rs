@@ -205,8 +205,7 @@ async fn test_gated_empty_cert_response_is_refused_as_unbound() {
     );
     let body: serde_json::Value = resp.json().await.expect("response body should be JSON");
     assert_ne!(
-        body,
-        serde_json::json!({"status": "No certificates provided"}),
+        body["code"], "ERR_CERTIFICATES_REQUIRED",
         "the ungated short-circuit must not answer on a gated layer"
     );
     assert!(ctx.certs_received.lock().await.is_empty());
@@ -243,11 +242,10 @@ async fn test_gated_cert_response_with_missing_certs_field_is_refused() {
     assert!(ctx.certs_received.lock().await.is_empty());
 }
 
-/// GAP G4, kept for the UNGATED layer: with no certificate gate configured, a
-/// `certificateResponse` with empty or absent `certificates` yields a 400 with
-/// the minimal body `{"status":"No certificates provided"}`, per TS
-/// auth-express-middleware:437-442 — a single-field body, not the standard
-/// `{status,code,message}` envelope.
+/// TS `@bsv/auth-express-middleware@2.4.0` parity (`index.ts:1318-1322`): with
+/// no certificate gate configured, a `certificateResponse` with empty or absent
+/// `certificates` yields `400` with
+/// `{"status":"error","code":"ERR_CERTIFICATES_REQUIRED","description":"No certificates were provided."}`.
 #[tokio::test]
 async fn test_ungated_empty_cert_response_returns_400() {
     init_tracing();
@@ -282,7 +280,11 @@ async fn test_ungated_empty_cert_response_returns_400() {
         let body: serde_json::Value = resp.json().await.expect("response body should be JSON");
         assert_eq!(
             body,
-            serde_json::json!({"status": "No certificates provided"})
+            serde_json::json!({
+                "status": "error",
+                "code": "ERR_CERTIFICATES_REQUIRED",
+                "description": "No certificates were provided.",
+            })
         );
     }
 }

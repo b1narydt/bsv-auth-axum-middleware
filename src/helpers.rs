@@ -218,6 +218,44 @@ pub(crate) fn extract_validated_auth_and_bound_headers(
     extract_validated_auth_headers_strict_inner(headers, false, true)
 }
 
+fn push_validated_bound_header<'a>(
+    lower: &'a str,
+    value: &'a axum::http::HeaderValue,
+    seen_bound: &mut HeaderNameSet<'a>,
+    signed_bound: &mut Vec<(&'a str, &'a str)>,
+    bound_err: &mut Option<AuthMiddlewareError>,
+) {
+    if bound_err.is_some() || !is_bound_request_header(lower) {
+        return;
+    }
+    match value.to_str() {
+        Err(_) => {
+            *bound_err = Some(AuthMiddlewareError::MalformedRequest(format!(
+                "non-UTF-8 value for bound header: {lower}"
+            )));
+        }
+        Ok(val) if contains_unsafe_header_char(val) => {
+            *bound_err = Some(AuthMiddlewareError::MalformedRequest(format!(
+                "unsafe control character in bound header: {lower}"
+            )));
+        }
+        Ok(val) => {
+            if seen_bound.insert(lower) {
+                let normalized = if lower == "content-type" {
+                    normalize_content_type_borrowed(val)
+                } else {
+                    val
+                };
+                signed_bound.push((lower, normalized));
+            } else {
+                *bound_err = Some(AuthMiddlewareError::MalformedRequest(format!(
+                    "duplicate bound request header: {lower}"
+                )));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn extract_validated_auth_headers_strict_inner(
     headers: &HeaderMap,
@@ -234,6 +272,7 @@ fn extract_validated_auth_headers_strict_inner(
     let mut seen_mask: u8 = 0;
     let mut seen_other = HeaderNameSet::new();
     let mut has_any_auth_header = false;
+    let mut had_bound_before_auth = false;
 
     let mut signed_bound: Vec<(&str, &str)> = Vec::new();
     let mut seen_bound = HeaderNameSet::new();
@@ -246,41 +285,39 @@ fn extract_validated_auth_headers_strict_inner(
     let mut signature: Option<&str> = None;
     let mut request_id: Option<&str> = None;
 
-    for (name, value) in headers {
+    for (idx, (name, value)) in headers.iter().enumerate() {
         // `http::HeaderName::as_str()` is guaranteed lowercase ASCII.
         let lower = name.as_str();
         if !lower.starts_with("x-bsv-auth") {
-            if collect_bound && bound_err.is_none() && is_bound_request_header(lower) {
-                match value.to_str() {
-                    Err(_) => {
-                        bound_err = Some(AuthMiddlewareError::MalformedRequest(format!(
-                            "non-UTF-8 value for bound header: {lower}"
-                        )));
-                    }
-                    Ok(val) if contains_unsafe_header_char(val) => {
-                        bound_err = Some(AuthMiddlewareError::MalformedRequest(format!(
-                            "unsafe control character in bound header: {lower}"
-                        )));
-                    }
-                    Ok(val) => {
-                        if !seen_bound.insert(lower) {
-                            bound_err = Some(AuthMiddlewareError::MalformedRequest(format!(
-                                "duplicate bound request header: {lower}"
-                            )));
-                        } else {
-                            let normalized = if lower == "content-type" {
-                                normalize_content_type_borrowed(val)
-                            } else {
-                                val
-                            };
-                            signed_bound.push((lower, normalized));
-                        }
-                    }
+            if collect_bound {
+                if has_any_auth_header {
+                    push_validated_bound_header(
+                        lower,
+                        value,
+                        &mut seen_bound,
+                        &mut signed_bound,
+                        &mut bound_err,
+                    );
+                } else if !had_bound_before_auth && is_bound_request_header(lower) {
+                    had_bound_before_auth = true;
                 }
             }
             continue;
         }
-        has_any_auth_header = true;
+        if !has_any_auth_header {
+            has_any_auth_header = true;
+            if collect_bound && had_bound_before_auth {
+                for (prev_name, prev_value) in headers.iter().take(idx) {
+                    push_validated_bound_header(
+                        prev_name.as_str(),
+                        prev_value,
+                        &mut seen_bound,
+                        &mut signed_bound,
+                        &mut bound_err,
+                    );
+                }
+            }
+        }
 
         let val_str = value.to_str().map_err(|_| {
             AuthMiddlewareError::MalformedRequest(format!(
@@ -738,5 +775,47 @@ mod tests {
         // For 1 byte 0x00 -> "AA=="; "AB==" decodes to 0x00 in permissive decoders
         assert!(is_canonical_base64("AA==", Some(1)));
         assert!(!is_canonical_base64("AB==", Some(1)));
+    }
+
+    #[test]
+    fn test_deferred_bound_header_collection_preserves_order_and_unauth_passthrough() {
+        // Unauthenticated request with duplicate bound headers returns Ok(None).
+        let mut unauth = HeaderMap::new();
+        unauth.append("content-type", HeaderValue::from_static("application/json"));
+        unauth.append("content-type", HeaderValue::from_static("text/plain"));
+        unauth.insert("x-bsv-payment", HeaderValue::from_static("abc"));
+        assert!(extract_validated_auth_and_bound_headers(&unauth)
+            .unwrap()
+            .is_none());
+
+        // Authenticated request with bound headers both BEFORE and AFTER x-bsv-auth-*.
+        let mut auth = HeaderMap::new();
+        auth.insert(
+            "content-type",
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        for (k, v) in valid_headers() {
+            if let Some(name) = k {
+                auth.insert(name, v);
+            }
+        }
+        auth.insert("x-bsv-custom", HeaderValue::from_static("val"));
+        let (_, bound) = extract_validated_auth_and_bound_headers(&auth)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bound,
+            vec![
+                ("content-type", "application/json"),
+                ("x-bsv-custom", "val")
+            ]
+        );
+
+        // Duplicate bound header across the auth-header boundary is still rejected.
+        auth.append("content-type", HeaderValue::from_static("text/plain"));
+        assert!(matches!(
+            extract_validated_auth_and_bound_headers(&auth),
+            Err(AuthMiddlewareError::MalformedRequest(_))
+        ));
     }
 }
