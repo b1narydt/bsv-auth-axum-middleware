@@ -35,13 +35,49 @@ pub enum AuthMiddlewareError {
     BsvSdk(#[from] bsv::auth::AuthError),
 
     /// Middleware-level auth failure: request lacked valid auth headers when
-    /// allow_unauthenticated=false. Emits TS body
-    /// `{"code":"UNAUTHORIZED","message":"Mutual-authentication failed!"}`.
+    /// `allow_unauthenticated=false`. Emits TS body
+    /// `{"status":"error","code":"UNAUTHORIZED","message":"Mutual-authentication failed!"}`.
     #[error("Mutual-authentication failed!")]
     Unauthorized,
 
+    /// Malformed authentication headers, handshake body, or bound HTTP headers.
+    /// Emits `400 Bad Request` with `code: "ERR_AUTH_MALFORMED"`.
+    #[error("malformed authentication request: {0}")]
+    MalformedRequest(String),
+
+    /// Unsupported HTTP method on `/.well-known/auth` (only `POST` is accepted).
+    /// Emits `405 Method Not Allowed` with `Allow: POST` and `code: "ERR_METHOD_NOT_ALLOWED"`.
+    #[error("Method not allowed")]
+    MethodNotAllowed,
+
+    /// Request or handshake body exceeded configured byte limits.
+    /// Emits `413 Payload Too Large` with `code: "ERR_PAYLOAD_TOO_LARGE"`.
+    #[error("Request payload too large")]
+    PayloadTooLarge,
+
+    /// Downstream response body exceeded configured `max_response_bytes`.
+    /// Emits a signed `413 Payload Too Large` with `code: "ERR_RESPONSE_TOO_LARGE"`.
+    #[error("Response payload too large")]
+    ResponseTooLarge,
+
+    /// Request carried a non-`identity` `Content-Encoding` header.
+    /// Emits `415 Unsupported Media Type` with `code: "ERR_UNSUPPORTED_CONTENT_ENCODING"`.
+    #[error("Unsupported content encoding")]
+    UnsupportedContentEncoding,
+
+    /// Middleware concurrency/buffering capacity was exceeded (pending handshakes,
+    /// global buffered body bytes, or certificate wait queue).
+    /// Emits `503 Service Unavailable` with `code: "ERR_AUTH_CAPACITY"`.
+    #[error("Authentication service at capacity")]
+    CapacityExceeded,
+
+    /// Timed out reading request or handshake body, or waiting for handshake reply.
+    /// Emits `408 Request Timeout` with `code: "ERR_REQUEST_TIMEOUT"`.
+    #[error("Request timed out")]
+    RequestTimeout,
+
     /// Certificate exchange timed out. Emits
-    /// `{"code":"CERTIFICATE_TIMEOUT","message":"Certificate request timed out"}`.
+    /// `{"status":"error","code":"CERTIFICATE_TIMEOUT","message":"Certificate request timed out"}`.
     #[error("Certificate request timed out")]
     CertificateTimeout,
 
@@ -51,20 +87,62 @@ pub enum AuthMiddlewareError {
     CertificateRejected(String),
 
     /// Response signing failed during general-message flow. Emits
-    /// `{"code":"ERR_RESPONSE_SIGNING_FAILED","description":"<reason>"}`.
+    /// `{"status":"error","code":"ERR_RESPONSE_SIGNING_FAILED","description":"<reason>"}`.
     #[error("{0}")]
     ResponseSigningFailed(String),
 }
 
-impl axum::response::IntoResponse for AuthMiddlewareError {
-    fn into_response(self) -> axum::response::Response {
-        use axum::http::StatusCode;
+fn map_bsv_sdk_error(
+    error: &bsv::auth::AuthError,
+) -> (axum::http::StatusCode, &'static str, &'static str) {
+    use axum::http::StatusCode;
+    match error {
+        bsv::auth::AuthError::NotAuthenticated(_) | bsv::auth::AuthError::SessionNotFound(_) => (
+            StatusCode::UNAUTHORIZED,
+            "ERR_NOT_AUTHENTICATED",
+            "Authentication session not found or not authenticated",
+        ),
+        bsv::auth::AuthError::AuthFailed(_)
+        | bsv::auth::AuthError::InvalidSignature(_)
+        | bsv::auth::AuthError::ReplayDetected(_) => (
+            StatusCode::UNAUTHORIZED,
+            "ERR_AUTH_FAILED",
+            "Authentication failed",
+        ),
+        bsv::auth::AuthError::InvalidMessage(_)
+        | bsv::auth::AuthError::InvalidNonce(_)
+        | bsv::auth::AuthError::SerializationError(_) => (
+            StatusCode::BAD_REQUEST,
+            "ERR_AUTH_MALFORMED",
+            "Malformed authentication message",
+        ),
+        bsv::auth::AuthError::CertificateValidation(_)
+        | bsv::auth::AuthError::MissingCertificate(_) => (
+            StatusCode::FORBIDDEN,
+            "ERR_CERTIFICATE_REJECTED",
+            "Certificate validation failed",
+        ),
+        bsv::auth::AuthError::Timeout(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            "ERR_TIMEOUT",
+            "Authentication operation timed out",
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ERR_INTERNAL_SERVER_ERROR",
+            "Internal authentication error",
+        ),
+    }
+}
 
-        // Variants that diverge from the standard {status,code,description}
-        // shape are emitted explicitly to match TS byte-for-byte.
-        match &self {
-            AuthMiddlewareError::Unauthorized => {
-                return (
+impl AuthMiddlewareError {
+    fn explicit_error_response(&self) -> Option<axum::response::Response> {
+        use axum::http::{header, HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
+
+        match self {
+            Self::Unauthorized => Some(
+                (
                     StatusCode::UNAUTHORIZED,
                     axum::Json(serde_json::json!({
                         "status": "error",
@@ -72,10 +150,10 @@ impl axum::response::IntoResponse for AuthMiddlewareError {
                         "message": "Mutual-authentication failed!",
                     })),
                 )
-                    .into_response();
-            }
-            AuthMiddlewareError::CertificateTimeout => {
-                return (
+                    .into_response(),
+            ),
+            Self::CertificateTimeout => Some(
+                (
                     StatusCode::REQUEST_TIMEOUT,
                     axum::Json(serde_json::json!({
                         "status": "error",
@@ -83,10 +161,10 @@ impl axum::response::IntoResponse for AuthMiddlewareError {
                         "message": "Certificate request timed out",
                     })),
                 )
-                    .into_response();
-            }
-            AuthMiddlewareError::CertificateRejected(reason) => {
-                return (
+                    .into_response(),
+            ),
+            Self::CertificateRejected(reason) => Some(
+                (
                     StatusCode::FORBIDDEN,
                     axum::Json(serde_json::json!({
                         "status": "error",
@@ -94,10 +172,10 @@ impl axum::response::IntoResponse for AuthMiddlewareError {
                         "description": reason,
                     })),
                 )
-                    .into_response();
-            }
-            AuthMiddlewareError::ResponseSigningFailed(reason) => {
-                return (
+                    .into_response(),
+            ),
+            Self::ResponseSigningFailed(reason) => Some(
+                (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     axum::Json(serde_json::json!({
                         "status": "error",
@@ -105,56 +183,102 @@ impl axum::response::IntoResponse for AuthMiddlewareError {
                         "description": reason,
                     })),
                 )
+                    .into_response(),
+            ),
+            Self::MethodNotAllowed => {
+                let mut resp = (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    axum::Json(serde_json::json!({
+                        "status": "error",
+                        "code": "ERR_METHOD_NOT_ALLOWED",
+                        "description": "Method not allowed; use POST",
+                    })),
+                )
                     .into_response();
+                resp.headers_mut()
+                    .insert(header::ALLOW, HeaderValue::from_static("POST"));
+                Some(resp)
             }
-            _ => {}
+            _ => None,
+        }
+    }
+}
+
+impl axum::response::IntoResponse for AuthMiddlewareError {
+    fn into_response(self) -> axum::response::Response {
+        use axum::http::StatusCode;
+
+        if let Some(resp) = self.explicit_error_response() {
+            return resp;
         }
 
-        let status = match &self {
-            AuthMiddlewareError::BsvSdk(e) => match e {
-                // A not-yet-established session is an authentication state, not
-                // a server fault — return 401 (matches TS semantics) rather than
-                // letting it fall through to 500.
-                bsv::auth::AuthError::NotAuthenticated(_)
-                | bsv::auth::AuthError::SessionNotFound(_)
-                | bsv::auth::AuthError::AuthFailed(_)
-                | bsv::auth::AuthError::InvalidSignature(_) => StatusCode::UNAUTHORIZED,
-                bsv::auth::AuthError::Timeout(_) => StatusCode::REQUEST_TIMEOUT,
-                // A replayed authenticated request is a client auth rejection,
-                // not a server fault — 401, not 500 (bsv-sdk 0.2.88 anti-replay).
-                bsv::auth::AuthError::ReplayDetected(_) => StatusCode::UNAUTHORIZED,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            },
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        let (status, code, description): (StatusCode, &'static str, &'static str) = match &self {
+            Self::MalformedRequest(_) => (
+                StatusCode::BAD_REQUEST,
+                "ERR_AUTH_MALFORMED",
+                "Malformed authentication request",
+            ),
+            Self::PayloadTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "ERR_PAYLOAD_TOO_LARGE",
+                "Request payload exceeds maximum allowed size",
+            ),
+            Self::ResponseTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "ERR_RESPONSE_TOO_LARGE",
+                "Response payload exceeds maximum allowed size",
+            ),
+            Self::UnsupportedContentEncoding => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "ERR_UNSUPPORTED_CONTENT_ENCODING",
+                "Unsupported Content-Encoding; only identity is accepted",
+            ),
+            Self::CapacityExceeded => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ERR_AUTH_CAPACITY",
+                "Authentication middleware is temporarily at capacity",
+            ),
+            Self::RequestTimeout => (
+                StatusCode::REQUEST_TIMEOUT,
+                "ERR_REQUEST_TIMEOUT",
+                "Request timed out",
+            ),
+            Self::BsvSdk(e) => map_bsv_sdk_error(e),
+            Self::Transport(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ERR_TRANSPORT",
+                "Authentication transport error",
+            ),
+            Self::Config(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ERR_CONFIG",
+                "Authentication middleware configuration error",
+            ),
+            Self::Payload(_) => (
+                StatusCode::BAD_REQUEST,
+                "ERR_PAYLOAD",
+                "Invalid authentication payload",
+            ),
+            Self::Unauthorized
+            | Self::CertificateTimeout
+            | Self::CertificateRejected(_)
+            | Self::ResponseSigningFailed(_)
+            | Self::MethodNotAllowed => unreachable!("handled in match above"),
         };
 
-        let code = match &self {
-            AuthMiddlewareError::BsvSdk(e) => match e {
-                bsv::auth::AuthError::NotAuthenticated(_)
-                | bsv::auth::AuthError::SessionNotFound(_) => "ERR_NOT_AUTHENTICATED",
-                bsv::auth::AuthError::AuthFailed(_) => "ERR_AUTH_FAILED",
-                bsv::auth::AuthError::InvalidSignature(_) => "ERR_INVALID_SIGNATURE",
-                bsv::auth::AuthError::Timeout(_) => "ERR_TIMEOUT",
-                bsv::auth::AuthError::ReplayDetected(_) => "ERR_REPLAY_DETECTED",
-                _ => "ERR_INTERNAL_SERVER_ERROR",
-            },
-            AuthMiddlewareError::Transport(_) => "ERR_TRANSPORT",
-            AuthMiddlewareError::Config(_) => "ERR_CONFIG",
-            AuthMiddlewareError::Payload(_) => "ERR_PAYLOAD",
-            AuthMiddlewareError::Unauthorized
-            | AuthMiddlewareError::CertificateTimeout
-            | AuthMiddlewareError::CertificateRejected(_)
-            | AuthMiddlewareError::ResponseSigningFailed(_) => {
-                unreachable!("handled in match above")
-            }
-        };
+        tracing::warn!(
+            status = status.as_u16(),
+            code,
+            error = %self,
+            "returning sanitized authentication error response"
+        );
 
         (
             status,
             axum::Json(serde_json::json!({
                 "status": "error",
                 "code": code,
-                "description": self.to_string(),
+                "description": description,
             })),
         )
             .into_response()
@@ -281,18 +405,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_error_response_body_format_transport() {
+    async fn test_error_response_body_format_transport_is_sanitized() {
         use axum::body::to_bytes;
         use axum::response::IntoResponse;
 
-        let err = AuthMiddlewareError::Transport("connection refused".to_string());
+        let err = AuthMiddlewareError::Transport("internal socket 10.0.0.5 refused".to_string());
         let resp = err.into_response();
+        assert_eq!(resp.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
         assert_eq!(json["status"], "error");
         assert_eq!(json["code"], "ERR_TRANSPORT");
-        assert_eq!(json["description"], "transport error: connection refused");
+        assert_eq!(json["description"], "Authentication transport error");
+        assert!(!json["description"].as_str().unwrap().contains("10.0.0.5"));
     }
 
     #[tokio::test]
@@ -313,8 +439,75 @@ mod tests {
         assert_eq!(json["code"], "ERR_NOT_AUTHENTICATED");
         assert_eq!(
             json["description"],
-            "bsv sdk error: not authenticated: no session"
+            "Authentication session not found or not authenticated"
         );
+    }
+
+    #[tokio::test]
+    async fn test_invalid_signature_and_replay_map_to_err_auth_failed() {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse;
+
+        for err in [
+            AuthMiddlewareError::BsvSdk(bsv::auth::AuthError::InvalidSignature(
+                "secret detail".to_string(),
+            )),
+            AuthMiddlewareError::BsvSdk(bsv::auth::AuthError::ReplayDetected(
+                "secret nonce".to_string(),
+            )),
+            AuthMiddlewareError::BsvSdk(bsv::auth::AuthError::AuthFailed("bad".to_string())),
+        ] {
+            let resp = err.into_response();
+            assert_eq!(resp.status(), http::StatusCode::UNAUTHORIZED);
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["status"], "error");
+            assert_eq!(json["code"], "ERR_AUTH_FAILED");
+            assert_eq!(json["description"], "Authentication failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_invalid_message_and_cert_validation_map_correctly() {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse;
+
+        let resp = AuthMiddlewareError::BsvSdk(bsv::auth::AuthError::InvalidMessage(
+            "bad version".to_string(),
+        ))
+        .into_response();
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "ERR_AUTH_MALFORMED");
+
+        let resp = AuthMiddlewareError::BsvSdk(bsv::auth::AuthError::CertificateValidation(
+            "bad cert".to_string(),
+        ))
+        .into_response();
+        assert_eq!(resp.status(), http::StatusCode::FORBIDDEN);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "ERR_CERTIFICATE_REJECTED");
+    }
+
+    #[tokio::test]
+    async fn test_method_not_allowed_sets_allow_post_header() {
+        use axum::body::to_bytes;
+        use axum::response::IntoResponse;
+
+        let resp = AuthMiddlewareError::MethodNotAllowed.into_response();
+        assert_eq!(resp.status(), http::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            resp.headers()
+                .get(http::header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("POST")
+        );
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "error");
+        assert_eq!(json["code"], "ERR_METHOD_NOT_ALLOWED");
     }
 
     #[tokio::test]
@@ -331,7 +524,7 @@ mod tests {
         assert_eq!(json["code"], "ERR_CONFIG");
         assert_eq!(
             json["description"],
-            "configuration error: wallet is required"
+            "Authentication middleware configuration error"
         );
     }
 
@@ -342,11 +535,12 @@ mod tests {
 
         let err = AuthMiddlewareError::Payload("invalid bytes".to_string());
         let resp = err.into_response();
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
         assert_eq!(json["status"], "error");
         assert_eq!(json["code"], "ERR_PAYLOAD");
-        assert_eq!(json["description"], "payload error: invalid bytes");
+        assert_eq!(json["description"], "Invalid authentication payload");
     }
 }

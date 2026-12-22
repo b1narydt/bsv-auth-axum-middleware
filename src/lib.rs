@@ -14,14 +14,22 @@ pub mod transport;
 pub use certificate::{
     certificate_listener_task, validate_certificate, CertRejectReason, CertificateGate,
     CertificateValidationPolicy, CERTIFICATE_OBSERVER_CALLBACK_TIMEOUT,
-    CERTIFICATE_OBSERVER_EVENT_CAPACITY,
+    CERTIFICATE_OBSERVER_EVENT_CAPACITY, DEFAULT_MAX_CERTIFICATE_WAITERS,
 };
 pub use config::{
     AuthMiddlewareConfig, AuthMiddlewareConfigBuilder, CertificateAuthorizationDecision,
-    CertificateAuthorizer, OnCertificatesReceived,
+    CertificateAuthorizer, OnCertificatesReceived, DEFAULT_BODY_READ_TIMEOUT,
+    DEFAULT_MAX_HANDSHAKE_BYTES, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
 };
 pub use error::AuthMiddlewareError;
 pub use extractor::{Authenticated, AuthenticatedSession};
-pub use helpers::{extract_auth_headers, AuthHeaders};
-pub use middleware::{AuthLayer, AuthService};
-pub use transport::{ActixTransport, DEFAULT_PENDING_TIMEOUT};
+pub use helpers::{
+    extract_auth_headers, extract_auth_headers_strict, try_build_auth_message, AuthHeaders,
+};
+pub use middleware::{ApplicationManagedResponse, AuthLayer, AuthService};
+#[allow(deprecated)]
+pub use transport::ActixTransport;
+pub use transport::{
+    AxumTransport, PendingRegistration, DEFAULT_MAX_PENDING_HANDSHAKES, DEFAULT_PENDING_TIMEOUT,
+};

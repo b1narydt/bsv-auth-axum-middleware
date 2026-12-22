@@ -1,11 +1,11 @@
 //! Certificate exchange integration tests for BRC-103/104 authentication middleware.
 //!
 //! Tests validate the full certificate request/response flow using a test
-//! server configured with certificatesToRequest and a client MockWallet
-//! holding issued MasterCertificates.
+//! server configured with `certificatesToRequest` and a client `MockWallet`
+//! holding issued `MasterCertificates`.
 //!
-//! Mirrors TS testCertificaterequests.test.ts (Tests 12 and 16).
-//! Ported from actix certificate_tests.rs — test names preserved exactly.
+//! Mirrors TS `testCertificaterequests.test.ts` (Tests 12 and 16).
+//! Ported from actix `certificate_tests.rs` — test names preserved exactly.
 
 mod common;
 
@@ -35,7 +35,7 @@ fn init_tracing() {
     });
 }
 
-/// Decode a base64 string to [u8; 32].
+/// Decode a base64 string to `[u8; 32]`.
 fn base64_decode_32(s: &str) -> [u8; 32] {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
@@ -47,16 +47,16 @@ fn base64_decode_32(s: &str) -> [u8; 32] {
     arr
 }
 
-/// Test 16 (TS cert test): Client with MasterCertificate authenticates to
+/// Test 16 (TS cert test): Client with `MasterCertificate` authenticates to
 /// cert-protected endpoint.
 ///
 /// Flow:
-/// 1. Certifier issues MasterCertificate to client wallet
-/// 2. Client creates AuthFetch with the certificate
-/// 3. Client POSTs to /cert-protected-endpoint
-/// 4. During handshake, server requests certs (certificatesToRequest)
+/// 1. Certifier issues `MasterCertificate` to client wallet
+/// 2. Client creates `AuthFetch` with the certificate
+/// 3. Client POSTs to `/cert-protected-endpoint`
+/// 4. During handshake, server requests certs (`certificatesToRequest`)
 /// 5. Client auto-responds with matching certificates
-/// 6. Server's onCertificatesReceived callback fires
+/// 6. Server's `onCertificatesReceived` callback fires
 /// 7. Handler returns 200 because certs were received
 #[tokio::test]
 async fn test_cert_protected_endpoint() {
@@ -292,7 +292,7 @@ async fn test_ungated_empty_cert_response_returns_400() {
 ///
 /// NOTE: The TS test uses `sendCertificateRequest` which is a separate method.
 /// In the Rust SDK, certificate requests are configured via
-/// `set_requested_certificates` on AuthFetch, and the exchange happens during
+/// `set_requested_certificates` on `AuthFetch`, and the exchange happens during
 /// the handshake when both sides specify their requested certificates.
 ///
 /// Security-posture note (CUSTODY-AUTH): the server is now *cert-gated*

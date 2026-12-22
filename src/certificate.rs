@@ -27,7 +27,7 @@
 //!    re-implementing certificate crypto.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::Notify;
 
 use crate::config::OnCertificatesReceived;
+use crate::error::AuthMiddlewareError;
 
 /// Maximum number of identities retained by each compatibility-only observer
 /// map. Exact-session HTTP authority is held separately and is not affected.
@@ -59,6 +60,65 @@ pub const CERTIFICATE_OBSERVER_EVENT_CAPACITY: usize = 1024;
 /// sequentially, so concurrency is fixed at one and never grows with load.
 pub const CERTIFICATE_OBSERVER_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default maximum number of concurrent general requests waiting on pending
+/// session certificate decisions (`503 ERR_AUTH_CAPACITY` once exceeded).
+pub const DEFAULT_MAX_CERTIFICATE_WAITERS: usize = 1_000;
+
+/// Drop-cancelled handle for the background session-pruner task.
+pub(crate) struct SessionPrunerGuard(tokio::task::AbortHandle);
+
+impl Drop for SessionPrunerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Outcome of waiting for a pending session certificate decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionWaitOutcome {
+    /// The session's certificate batch committed while waiting.
+    Committed,
+    /// The session's certificate proof was rejected by the authorizer.
+    Rejected(String),
+    /// The wait deadline elapsed before a terminal decision arrived.
+    TimedOut,
+}
+
+struct ActiveWaiterGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveWaiterGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Result<Self, AuthMiddlewareError> {
+        let cap = limit.max(1);
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            if current >= cap {
+                return Err(AuthMiddlewareError::CapacityExceeded);
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Ok(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveWaiterGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Validation policy + result
 // ---------------------------------------------------------------------------
@@ -66,8 +126,17 @@ pub const CERTIFICATE_OBSERVER_CALLBACK_TIMEOUT: Duration = Duration::from_secs(
 /// Server-side certificate validation policy.
 ///
 /// A **non-empty** `trusted_certifiers` set makes certificate validation
-/// MANDATORY and engages the per-identity gate. An **empty** set means
+/// MANDATORY and engages the per-session gate. An **empty** set means
 /// certificates are not required (the gate is not engaged at all).
+///
+/// # Revocation Notice
+///
+/// Structural validation verifies subject binding, certifier trust, requested
+/// certificate types, disclosed fields, and the certifier's ECDSA signature,
+/// but does **not** perform on-chain UTXO revocation checks against
+/// `cert.revocation_outpoint`. Applications that require revocation enforcement
+/// must verify `cert.revocation_outpoint` inside their blocking
+/// [`CertificateAuthorizer`](crate::config::CertificateAuthorizer).
 #[derive(Clone, Debug, Default)]
 pub struct CertificateValidationPolicy {
     /// Certifier identity keys (compressed DER hex) the server trusts. A
@@ -80,6 +149,7 @@ pub struct CertificateValidationPolicy {
 
 impl CertificateValidationPolicy {
     /// Whether this policy engages certificate validation (non-empty trusted set).
+    #[must_use]
     pub fn is_engaged(&self) -> bool {
         !self.trusted_certifiers.is_empty()
     }
@@ -107,6 +177,14 @@ pub enum CertRejectReason {
 /// the exact checks and their TS-parity references. `verifier_wallet` MUST be an
 /// "anyone" wallet ([`ProtoWallet::anyone`]) — certificate signatures are
 /// produced against the anonymous counterparty.
+///
+/// Note: on-chain revocation verification (`cert.revocation_outpoint`) is not
+/// performed here and must be enforced inside the application's
+/// [`CertificateAuthorizer`](crate::config::CertificateAuthorizer) when needed.
+///
+/// # Errors
+/// Returns [`CertRejectReason`] describing which structural or cryptographic
+/// check failed.
 pub async fn validate_certificate(
     cert: &Certificate,
     sender_identity_key: &str,
@@ -168,6 +246,9 @@ pub struct CertificateGate {
     observation_mutation: Arc<std::sync::Mutex<()>>,
     // Identity-only maps above are legacy observation APIs, never HTTP authority.
     sessions: Arc<DashMap<String, Arc<SessionCertificates>>>,
+    session_waiters: Arc<DashMap<String, Arc<Notify>>>,
+    session_rejections: Arc<DashMap<String, String>>,
+    active_waiters: Arc<AtomicUsize>,
     policy: Option<Arc<CertificateValidationPolicy>>,
     admission: Arc<tokio::sync::Mutex<()>>,
     next_provisional_owner: Arc<AtomicU64>,
@@ -208,6 +289,9 @@ enum SessionCertificateBatch {
 
 struct ProvisionalSessionBatch {
     record: Arc<SessionCertificates>,
+    session_nonce: String,
+    session_waiters: Arc<DashMap<String, Arc<Notify>>>,
+    session_rejections: Arc<DashMap<String, String>>,
     owner: u64,
     armed: bool,
 }
@@ -228,6 +312,11 @@ impl ProvisionalSessionBatch {
             }) if owner == self.owner => {
                 *batch = Some(SessionCertificateBatch::Committed(certificates));
                 self.armed = false;
+                drop(batch);
+                self.session_rejections.remove(&self.session_nonce);
+                if let Some((_, notify)) = self.session_waiters.remove(&self.session_nonce) {
+                    notify.notify_waiters();
+                }
                 Ok(())
             }
             other => {
@@ -264,6 +353,7 @@ impl Drop for ProvisionalSessionBatch {
 
 impl CertificateGate {
     /// Create a new certificate gate with empty maps.
+    #[must_use]
     pub fn new() -> Self {
         Self {
             pending: Arc::new(DashMap::new()),
@@ -274,6 +364,9 @@ impl CertificateGate {
             },
             observation_mutation: Arc::new(std::sync::Mutex::new(())),
             sessions: Arc::new(DashMap::new()),
+            session_waiters: Arc::new(DashMap::new()),
+            session_rejections: Arc::new(DashMap::new()),
+            active_waiters: Arc::new(AtomicUsize::new(0)),
             policy: None,
             admission: Arc::new(tokio::sync::Mutex::new(())),
             next_provisional_owner: Arc::new(AtomicU64::new(1)),
@@ -359,6 +452,24 @@ impl CertificateGate {
             {
                 self.sessions
                     .remove_if(&nonce, |_, current| Arc::ptr_eq(current, &record));
+                self.session_rejections.remove(&nonce);
+                if let Some((_, notify)) = self.session_waiters.remove(&nonce) {
+                    notify.notify_waiters();
+                }
+            }
+        }
+        // Also prune orphaned rejection entries whose session is no longer active.
+        let rejected_keys: Vec<String> = self
+            .session_rejections
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        for nonce in rejected_keys {
+            if active_identity(nonce.clone()).await.is_none() {
+                self.session_rejections.remove(&nonce);
+                if let Some((_, notify)) = self.session_waiters.remove(&nonce) {
+                    notify.notify_waiters();
+                }
             }
         }
     }
@@ -373,12 +484,15 @@ impl CertificateGate {
         .await;
     }
 
-    pub(crate) fn start_session_pruner<W>(&self, peer: std::sync::Weak<bsv::auth::peer::Peer<W>>)
+    pub(crate) fn start_session_pruner<W>(
+        &self,
+        peer: std::sync::Weak<bsv::auth::peer::Peer<W>>,
+    ) -> SessionPrunerGuard
     where
         W: bsv::wallet::interfaces::WalletInterface + Clone + 'static,
     {
         let gate = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 let Some(peer) = peer.upgrade() else {
@@ -389,12 +503,77 @@ impl CertificateGate {
                 gate.prune_sessions(&peer).await;
             }
         });
+        SessionPrunerGuard(handle.abort_handle())
+    }
+
+    /// Record a terminal authorizer rejection for a session and wake any
+    /// racing general requests waiting on its certificate decision.
+    pub(crate) fn record_session_rejection(&self, session_nonce: &str, reason: String) {
+        self.session_rejections
+            .insert(session_nonce.to_string(), reason);
+        if let Some((_, notify)) = self.session_waiters.remove(session_nonce) {
+            notify.notify_waiters();
+        }
+    }
+
+    /// Suspend a racing general request up to `timeout` waiting for this exact
+    /// session's certificate batch to commit or be rejected.
+    ///
+    /// Enforces a global cap of `max_waiters` concurrent waiting requests,
+    /// returning [`AuthMiddlewareError::CapacityExceeded`] (`503
+    /// ERR_AUTH_CAPACITY`) when saturated.
+    pub(crate) async fn wait_for_session_decision(
+        &self,
+        session_nonce: &str,
+        identity_key: &str,
+        timeout: Duration,
+        max_waiters: usize,
+    ) -> Result<SessionWaitOutcome, AuthMiddlewareError> {
+        let _waiter_guard = ActiveWaiterGuard::try_acquire(&self.active_waiters, max_waiters)?;
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            let notify = self
+                .session_waiters
+                .entry(session_nonce.to_string())
+                .or_insert_with(|| Arc::new(Notify::new()))
+                .clone();
+            let notified = notify.notified();
+
+            // Re-check terminal states AFTER registering interest to prevent lost wakeups.
+            if self
+                .validated_for_session(session_nonce, identity_key)
+                .await
+                .is_some()
+            {
+                return Ok(SessionWaitOutcome::Committed);
+            }
+            if let Some(reason) = self.session_rejections.get(session_nonce) {
+                return Ok(SessionWaitOutcome::Rejected(reason.clone()));
+            }
+
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                // Final check right after deadline expiry.
+                if self
+                    .validated_for_session(session_nonce, identity_key)
+                    .await
+                    .is_some()
+                {
+                    return Ok(SessionWaitOutcome::Committed);
+                }
+                if let Some(reason) = self.session_rejections.get(session_nonce) {
+                    return Ok(SessionWaitOutcome::Rejected(reason.clone()));
+                }
+                return Ok(SessionWaitOutcome::TimedOut);
+            }
+        }
     }
 
     /// Read only the batch validated for this exact local BRC session and peer.
     /// Identity-only listener updates cannot populate or replace this record.
     /// This is a snapshot lookup; the HTTP middleware separately verifies the
     /// request signature and checks SDK session liveness before and after it.
+    #[allow(clippy::unused_async)]
     pub async fn validated_for_session(
         &self,
         session_nonce: &str,
@@ -487,11 +666,10 @@ impl CertificateGate {
             return Err(reject());
         }
 
-        // Bound persistent records to the SDK's active session set during
-        // admission as well as while idle. Serialize prune+insert so a burst of
-        // concurrent handshakes cannot accumulate a lifetime-sized stale map.
-        let admission = self.admission.lock().await;
+        // Prune expired sessions OUTSIDE the global admission mutex so
+        // concurrent handshakes do not serialize behind O(N) async SDK lookups.
         self.prune_sessions(peer).await;
+        let admission = self.admission.lock().await;
         let record = self
             .sessions
             .entry(context.session_nonce.clone())
@@ -539,6 +717,9 @@ impl CertificateGate {
         drop(batch);
         Ok(ProvisionalSessionBatch {
             record,
+            session_nonce: context.session_nonce.clone(),
+            session_waiters: Arc::clone(&self.session_waiters),
+            session_rejections: Arc::clone(&self.session_rejections),
             owner,
             armed: true,
         })
@@ -759,74 +940,71 @@ pub async fn certificate_listener_task(
     let verifier = ProtoWallet::anyone();
 
     loop {
-        match cert_rx.recv().await {
-            Some((sender_key, certs)) => {
-                tracing::info!(
-                    sender = %sender_key,
-                    count = certs.len(),
-                    "certificates received from peer; validating"
-                );
+        if let Some((sender_key, certs)) = cert_rx.recv().await {
+            tracing::info!(
+                sender = %sender_key,
+                count = certs.len(),
+                "certificates received from peer; validating"
+            );
 
-                if certs.is_empty() {
+            if certs.is_empty() {
+                tracing::warn!(
+                    sender = %sender_key,
+                    "no certificates provided -- observation dropped"
+                );
+                continue;
+            }
+
+            // Validate EVERY certificate; reject the whole batch on
+            // the first failure (do not release the gate).
+            let mut all_valid = true;
+            for cert in &certs {
+                if let Err(reason) =
+                    validate_certificate(cert, &sender_key, &policy, &verifier).await
+                {
                     tracing::warn!(
                         sender = %sender_key,
-                        "no certificates provided -- observation dropped"
+                        ?reason,
+                        "certificate observation rejected"
                     );
-                    continue;
-                }
-
-                // Validate EVERY certificate; reject the whole batch on
-                // the first failure (do not release the gate).
-                let mut all_valid = true;
-                for cert in &certs {
-                    if let Err(reason) =
-                        validate_certificate(cert, &sender_key, &policy, &verifier).await
-                    {
-                        tracing::warn!(
-                            sender = %sender_key,
-                            ?reason,
-                            "certificate observation rejected"
-                        );
-                        all_valid = false;
-                        break;
-                    }
-                }
-                if !all_valid {
-                    continue;
-                }
-
-                tracing::info!(
-                    sender = %sender_key,
-                    count = certs.len(),
-                    "all certificates validated -- recording observation"
-                );
-
-                // This identity-only observation is not HTTP authority and has
-                // already passed SDK admission before reaching this queue.
-                gate.mark_validated(&sender_key, certs.clone());
-
-                // Await one callback at a time with a fixed deadline. Keeping
-                // it in this task (rather than spawning) bounds concurrency.
-                if let Some(ref cb) = callback {
-                    if !invoke_certificate_observer(
-                        cb,
-                        sender_key.clone(),
-                        certs,
-                        CERTIFICATE_OBSERVER_CALLBACK_TIMEOUT,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            sender = %sender_key,
-                            "post-admission certificate observer timed out"
-                        );
-                    }
+                    all_valid = false;
+                    break;
                 }
             }
-            None => {
-                tracing::debug!("certificate receiver closed");
-                break;
+            if !all_valid {
+                continue;
             }
+
+            tracing::info!(
+                sender = %sender_key,
+                count = certs.len(),
+                "all certificates validated -- recording observation"
+            );
+
+            // This identity-only observation is not HTTP authority and has
+            // already passed SDK admission before reaching this queue.
+            gate.mark_validated(&sender_key, certs.clone());
+
+            // Await one callback at a time with a fixed deadline. Keeping
+            // it in this task (rather than spawning) bounds concurrency.
+            if let Some(ref cb) = callback {
+                if !invoke_certificate_observer(
+                    cb,
+                    sender_key.clone(),
+                    certs,
+                    CERTIFICATE_OBSERVER_CALLBACK_TIMEOUT,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        sender = %sender_key,
+                        "post-admission certificate observer timed out"
+                    );
+                }
+            }
+        } else {
+            tracing::debug!("certificate receiver closed");
+            break;
         }
     }
     tracing::debug!("certificate listener task exiting");
@@ -930,8 +1108,13 @@ mod tests {
                 certificates: Vec::new(),
             })),
         });
+        let session_waiters = Arc::new(DashMap::new());
+        let session_rejections = Arc::new(DashMap::new());
         let cancelled = ProvisionalSessionBatch {
             record: record.clone(),
+            session_nonce: "session-1".to_string(),
+            session_waiters: session_waiters.clone(),
+            session_rejections: session_rejections.clone(),
             owner: 1,
             armed: true,
         };
@@ -946,6 +1129,9 @@ mod tests {
         });
         drop(ProvisionalSessionBatch {
             record: record.clone(),
+            session_nonce: "session-1".to_string(),
+            session_waiters: session_waiters.clone(),
+            session_rejections: session_rejections.clone(),
             owner: 1,
             armed: true,
         });
@@ -956,6 +1142,9 @@ mod tests {
 
         ProvisionalSessionBatch {
             record: record.clone(),
+            session_nonce: "session-1".to_string(),
+            session_waiters,
+            session_rejections,
             owner: 2,
             armed: true,
         }

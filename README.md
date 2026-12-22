@@ -49,7 +49,7 @@ use bsv::auth::peer::Peer;
 use bsv::primitives::private_key::PrivateKey;
 use bsv::wallet::proto_wallet::ProtoWallet;
 use bsv_auth_axum_middleware::{
-    AuthMiddlewareConfigBuilder, AuthLayer, Authenticated, ActixTransport,
+    AuthMiddlewareConfigBuilder, AuthLayer, Authenticated, AxumTransport,
 };
 
 #[tokio::main]
@@ -65,8 +65,8 @@ async fn main() {
         .build()
         .expect("valid config");
 
-    // 3. Create transport and peer.
-    let transport = Arc::new(ActixTransport::new());
+    // 3. Create transport and peer (or use AuthLayer::from_config_standalone(config)).
+    let transport = Arc::new(AxumTransport::new());
     let peer = Arc::new(Peer::new(wallet, transport.clone()));
 
     // 4. Build the auth layer (spawns certificate listener if configured).
@@ -100,10 +100,17 @@ let config = AuthMiddlewareConfigBuilder::new()
     .wallet(wallet)                              // Required: WalletInterface impl
     .allow_unauthenticated(false)                // Optional: reject unauth requests (default)
     .certificates_to_request(certificate_set)    // Optional: request certs from peers
-    .trusted_certifiers(certifier_keys)           // Nonempty: engage certificate gate
-    .certificate_authorizer(authorizer)           // Required with trusted certifiers
-    .session_manager(session_mgr)                // Optional: track authenticated sessions
+    .trusted_certifiers(certifier_keys)          // Nonempty: engage certificate gate
+    .certificate_authorizer(authorizer)          // Required with trusted certifiers
+    .session_manager(session_mgr)                // Optional: used by from_config_standalone
     .on_certificates_received(callback)          // Optional: post-admission observation
+    .max_request_bytes(8 * 1024 * 1024)          // Optional: request body cap (default 8 MiB)
+    .max_handshake_bytes(1024 * 1024)            // Optional: handshake body cap (default 1 MiB)
+    .max_response_bytes(8 * 1024 * 1024)         // Optional: response body cap (default 8 MiB)
+    .max_total_buffered_bytes(64 * 1024 * 1024)  // Optional: global buffer budget (default 64 MiB)
+    .body_read_timeout(std::time::Duration::from_secs(30))
+    .certificate_wait_timeout(std::time::Duration::ZERO)
+    .allow_application_managed_responses(false)  // Optional: SSE/streaming two-sided opt-in
     .log_level(tracing::Level::INFO)             // Optional: install default tracing subscriber
     .build()
     .expect("valid config");
@@ -113,36 +120,78 @@ let config = AuthMiddlewareConfigBuilder::new()
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `wallet` | `W: WalletInterface` | *required* | Wallet used for signing, verification, and key operations |
-| `allow_unauthenticated` | `bool` | `false` | When `true`, requests without auth headers pass through to the handler |
+| `wallet` | `W: WalletInterface` | *required* | Wallet used for signing, verification, and key operations (used by `from_config_standalone`) |
+| `allow_unauthenticated` | `bool` | `false` | When `true`, requests without any `x-bsv-auth-*` headers pass through to the handler |
 | `certificates_to_request` | `RequestedCertificateSet` | `None` | Certificate types to request from peers after handshake |
 | `trusted_certifiers` | `Vec<String>` | empty | Trusted certifier public keys; a nonempty set engages mandatory certificate admission |
 | `certificate_authorizer` | `CertificateAuthorizer` | `None` | Blocking async policy decision; required when `trusted_certifiers` is nonempty |
-| `session_manager` | `SessionManager` | `None` | Manages authenticated sessions for repeat connections |
+| `session_manager` | `SessionManager` | `None` | Session manager wired automatically by `AuthLayer::from_config_standalone` |
 | `on_certificates_received` | `OnCertificatesReceived` | `None` | Post-admission async observation callback; it cannot grant or veto authority |
+| `allow_application_managed_responses` | `bool` | `false` | Enables two-sided opt-out of buffered response signing via the `ApplicationManagedResponse` response extension |
+| `max_request_bytes` | `usize` | `8 MiB` | Maximum authenticated request body size (`413 ERR_PAYLOAD_TOO_LARGE`) |
+| `max_handshake_bytes` | `usize` | `1 MiB` | Maximum `/.well-known/auth` body size (`413 ERR_PAYLOAD_TOO_LARGE`) |
+| `max_response_bytes` | `usize` | `8 MiB` | Maximum signed response body size (emits signed `413 ERR_RESPONSE_TOO_LARGE`) |
+| `max_total_buffered_bytes` | `usize` | `64 MiB` | Global concurrent buffered body budget across all in-flight requests/responses (`503 ERR_AUTH_CAPACITY`) |
+| `body_read_timeout` | `Duration` | `30s` | Maximum time spent reading a request or handshake body (`408 ERR_REQUEST_TIMEOUT`) |
+| `certificate_wait_timeout` | `Duration` | `0s` | Optional bounded wait duration for racing requests while a session's certificate decision is pending |
+| `max_certificate_waiters` | `usize` | `1_000` | Maximum concurrent requests suspended in the certificate wait gate (`503 ERR_AUTH_CAPACITY`) |
 | `log_level` | `tracing::Level` | `None` | When set, installs a default `tracing_subscriber::fmt` subscriber at that level |
+
+### CORS Preflight (`OPTIONS`) & Tower Layer Ordering
+
+`AuthLayer` authenticates all non-handshake routes when `allow_unauthenticated`
+is `false`. Browser CORS preflight `OPTIONS` requests do not carry
+`x-bsv-auth-*` headers, so if you serve browser clients with
+`tower_http::cors::CorsLayer`, apply `CorsLayer` **outside** `AuthLayer`
+(remembering that Axum executes `.layer(...)` calls from outermost/last to
+innermost/first):
+
+```rust,ignore
+let app = Router::new()
+    .route("/api/data", post(protected_handler))
+    .layer(auth_layer) // inner: runs after CORS preflight handling
+    .layer(cors_layer); // outer: handles OPTIONS preflight and attaches CORS headers
+```
+
+### Streaming / SSE Responses (`ApplicationManagedResponse`)
+
+BRC-104 response signing buffers the complete response body up to
+`max_response_bytes`. For Server-Sent Events (SSE) or other streaming endpoints
+that must bypass response buffering, opt in on **both** sides:
+
+1. Enable `.allow_application_managed_responses(true)` on
+   `AuthMiddlewareConfigBuilder`.
+2. Insert `ApplicationManagedResponse` into the handler's `Response` extensions.
+
+If a handler attaches `ApplicationManagedResponse` when
+`allow_application_managed_responses` is `false`, the middleware fails closed
+with `500` rather than hanging indefinitely trying to buffer a stream.
 
 ## Authentication Flow
 
 The middleware implements the full BRC-103/104 mutual authentication handshake:
 
-1. **Client initiates handshake** -- sends a request to `/.well-known/auth` with
-   its public key and a nonce. The middleware responds with the server's public
-   key and nonce, establishing a session.
+1. **Client initiates handshake** -- sends a `POST` request with
+   `content-type: application/json` to `/.well-known/auth` with its public key
+   and a nonce. The middleware responds with the server's public key and nonce,
+   establishing a session.
 
-2. **Client sends authenticated request** -- includes `x-bsv-auth-*` headers
-   containing the identity key, nonce, and a cryptographic signature over the
-   request body.
+2. **Client sends authenticated request** -- includes all six `x-bsv-auth-*`
+   headers containing the identity key, nonces, 32-byte base64 request ID, and
+   a cryptographic signature over the canonical BRC-104/118 request preimage.
 
-3. **Middleware verifies request** -- checks the signature against the request
-   body and headers, confirming the sender's identity. If verification fails,
-   the request is rejected with a 401 response.
+3. **Middleware verifies request** -- validates header formatting and body size
+   bounds, verifies the signature against the request body and headers, and
+   confirms the sender's identity. Partial or malformed auth headers are
+   rejected with `400 ERR_AUTH_MALFORMED` (even when `allow_unauthenticated` is
+   `true`); invalid signatures or replayed requests return `401 ERR_AUTH_FAILED`.
 
 4. **Handler receives identity** -- the `Authenticated` extractor provides the
-   verified `identity_key` and optional `certificate_set` to route handlers.
+   verified `identity_key` and session-validated `certificates` to route handlers.
 
 5. **Middleware signs response** -- before sending the response back, the
-   middleware signs it with the server's key, completing mutual authentication.
+   middleware buffers up to `max_response_bytes` and signs it with the server's
+   key, completing mutual authentication.
 
 ## Certificate Exchange
 
@@ -163,7 +212,8 @@ let config = AuthMiddlewareConfigBuilder::new()
     .trusted_certifiers(vec![certifier_identity_key])
     .certificate_authorizer(Box::new(|identity_key, certificates| {
         Box::pin(async move {
-            // Apply application policy such as revocation/currentness here.
+            // Apply application policy such as on-chain revocation checks
+            // against `cert.revocation_outpoint` and currentness checks here.
             if application_admits(&identity_key, &certificates).await {
                 CertificateAuthorizationDecision::Accept
             } else {
@@ -180,6 +230,13 @@ let config = AuthMiddlewareConfigBuilder::new()
     .build()
     .expect("valid config");
 ```
+
+> **Revocation Notice:** Middleware structural validation verifies subject
+> binding, certifier pinning, requested types, disclosed fields, and the
+> certifier's ECDSA signature, but does **not** perform on-chain UTXO
+> revocation checks against `cert.revocation_outpoint`. Applications that
+> require revocation enforcement MUST check `cert.revocation_outpoint` inside
+> their blocking `certificate_authorizer`.
 
 Configure a nonempty `trusted_certifiers` set to engage certificate gating.
 Construction then requires a `certificate_authorizer`; omitting it is a
@@ -201,8 +258,9 @@ other's certificates. Nonempty-field proofs remain supported.
 Session records are pruned against the SDK's active-session lookup before new
 record insertion and every second while the middleware is running. This honors
 SDK cap eviction and idle expiry even without later HTTP traffic. The pruning
-task holds only a weak peer reference and stops after that peer is dropped;
-expired records never supply HTTP authority while awaiting the next sweep.
+task is drop-cancelled when the `AuthLayer` and all `AuthService` clones are
+dropped, holds only a weak peer reference, and never leaves stale records
+supplying HTTP authority while awaiting the next sweep.
 
 `Authenticated` retains its two-field public shape; `certificates` now means the
 batch proved by this exact request's authenticated BRC session. A separate

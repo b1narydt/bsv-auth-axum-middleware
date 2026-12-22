@@ -1,18 +1,19 @@
-//! Channel-based Transport implementation for Actix-web middleware.
+//! Channel-based `Transport` implementation for Axum middleware.
 //!
-//! `ActixTransport` implements the BSV SDK `Transport` trait using tokio
-//! channels for message passing. Oneshot channels provide per-request
-//! message correlation (replacing the TS callback map pattern), and an
-//! mpsc channel feeds incoming messages to the `Peer`.
+//! [`AxumTransport`] implements the BSV SDK [`Transport`] trait using Tokio
+//! channels for message passing. Bounded oneshot registrations provide
+//! per-request message correlation, and an `mpsc` channel feeds incoming
+//! messages to the `Peer`.
 //!
-//! Each pending registration is guarded by a cancellable background timeout
-//! task. If the peer never responds, the timeout fires, removes the entry
-//! from the pending map and drops the oneshot sender so the awaiting side
-//! observes a `RecvError` (mirrors the TS `openNextHandlerTimeouts` pattern
-//! in `auth-express-middleware` at lines 188, 453-460, and 629-651).
+//! The primary handshake API ([`AxumTransport::try_register_pending`]) enforces
+//! a configurable capacity cap (`DEFAULT_MAX_PENDING_HANDSHAKES = 1_000`) and
+//! returns an RAII [`PendingRegistration`] guard keyed by a monotonic
+//! registration ID, eliminating both per-request timer task exhaustion and ABA
+//! cleanup races.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -29,130 +30,270 @@ use crate::error::AuthMiddlewareError;
 /// / `openNextHandlerTimeouts` duration (30 seconds).
 pub const DEFAULT_PENDING_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default maximum number of concurrent pending handshake registrations,
+/// matching TS `DEFAULT_MAX_PENDING_REQUESTS` (`1_000`).
+pub const DEFAULT_MAX_PENDING_HANDSHAKES: usize = 1_000;
+
 /// Internal entry stored in the pending map.
-///
-/// Keeps the oneshot sender (for normal resolution) paired with the abort
-/// handle of the timeout task so both can be cleaned up atomically: successful
-/// `send()` aborts the timeout, timeout firing drops the sender.
 struct PendingEntry {
+    id: u64,
     sender: oneshot::Sender<AuthMessage>,
-    timeout_handle: AbortHandle,
+    timeout_handle: Option<AbortHandle>,
 }
 
-type PendingMap = Arc<tokio::sync::Mutex<HashMap<String, PendingEntry>>>;
+type PendingMap = Arc<Mutex<HashMap<String, PendingEntry>>>;
 
-/// Channel-based transport bridging Actix-web requests and the BSV SDK Peer.
+/// RAII handle for a bounded pending handshake registration on [`AxumTransport`].
 ///
-/// Stores a map of pending oneshot senders keyed by nonce for per-request
-/// message correlation. The `subscribe()` method returns an mpsc receiver
-/// for the Peer to consume incoming messages.
-pub struct ActixTransport {
-    /// Pending response senders keyed by nonce/request_id.
+/// Dropping this guard synchronously removes its exact `(key, id)` registration
+/// from the pending map (zero spawned cleanup tasks and immune to ABA races).
+pub struct PendingRegistration {
     pending: PendingMap,
+    key: String,
+    id: u64,
+    rx: Option<oneshot::Receiver<AuthMessage>>,
+    timeout: Duration,
+}
+
+impl PendingRegistration {
+    /// Attempt to receive an immediately available reply without waiting.
+    ///
+    /// # Errors
+    /// Returns [`oneshot::error::TryRecvError`] if no reply has been sent yet
+    /// or the sender was dropped.
+    pub fn try_recv(&mut self) -> Result<AuthMessage, oneshot::error::TryRecvError> {
+        match self.rx.as_mut() {
+            Some(rx) => rx.try_recv(),
+            None => Err(oneshot::error::TryRecvError::Closed),
+        }
+    }
+
+    /// Await the correlated reply up to the transport's configured pending timeout.
+    ///
+    /// # Errors
+    /// Returns [`AuthMiddlewareError::RequestTimeout`] on expiry or
+    /// [`AuthMiddlewareError::Transport`] if the reply channel closed before
+    /// delivery.
+    pub async fn recv_with_timeout(mut self) -> Result<AuthMessage, AuthMiddlewareError> {
+        let Some(rx) = self.rx.take() else {
+            return Err(AuthMiddlewareError::Transport(
+                "pending registration receiver already consumed".to_string(),
+            ));
+        };
+        match tokio::time::timeout(self.timeout, rx).await {
+            Ok(Ok(msg)) => Ok(msg),
+            Ok(Err(_)) => Err(AuthMiddlewareError::Transport(
+                "handshake response channel dropped".to_string(),
+            )),
+            Err(_) => Err(AuthMiddlewareError::RequestTimeout),
+        }
+    }
+}
+
+impl Drop for PendingRegistration {
+    fn drop(&mut self) {
+        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.get(&self.key).is_some_and(|e| e.id == self.id) {
+            if let Some(old) = guard.remove(&self.key) {
+                if let Some(handle) = old.timeout_handle {
+                    handle.abort();
+                }
+            }
+        }
+    }
+}
+
+/// Channel-based transport bridging Axum requests and the BSV SDK `Peer`.
+///
+/// Stores a bounded map of pending oneshot senders keyed by nonce for
+/// per-request message correlation. The `subscribe()` method returns an `mpsc`
+/// receiver for the `Peer` to consume incoming messages.
+pub struct AxumTransport {
+    /// Pending response senders keyed by `nonce`/`request_id`.
+    pending: PendingMap,
+    /// Monotonic registration ID generator preventing ABA removal races.
+    next_id: AtomicU64,
     /// Sender for feeding incoming messages to the Peer's subscription channel.
     incoming_tx: mpsc::Sender<AuthMessage>,
     /// Receiver taken once by the Peer via `subscribe()`.
-    /// Uses std::sync::Mutex because `subscribe()` is a sync fn that may be
-    /// called from within an async runtime (Peer::new calls it).
-    incoming_rx: std::sync::Mutex<Option<mpsc::Receiver<AuthMessage>>>,
-    /// Timeout applied to each `register_pending` entry. Defaults to 30s.
+    incoming_rx: Mutex<Option<mpsc::Receiver<AuthMessage>>>,
+    /// Timeout applied to each pending registration. Defaults to 30s.
     pending_timeout: Duration,
+    /// Maximum number of concurrent pending registrations. Defaults to 1,000.
+    max_pending: usize,
 }
 
-impl Default for ActixTransport {
+/// Backwards-compatibility alias for [`AxumTransport`].
+#[deprecated(since = "0.5.1", note = "renamed to AxumTransport")]
+pub type ActixTransport = AxumTransport;
+
+impl Default for AxumTransport {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ActixTransport {
-    /// Create a new transport with an internal mpsc channel and the default
-    /// 30-second pending-message timeout.
+impl AxumTransport {
+    /// Create a new transport with an internal `mpsc` channel, the default
+    /// 30-second pending-message timeout, and the default 1,000-entry cap.
+    #[must_use]
     pub fn new() -> Self {
-        Self::with_timeout(DEFAULT_PENDING_TIMEOUT)
+        Self::with_limits(DEFAULT_PENDING_TIMEOUT, DEFAULT_MAX_PENDING_HANDSHAKES)
     }
 
-    /// Create a new transport with a custom pending-message timeout. Each
-    /// entry registered via `register_pending` is automatically cleaned up
-    /// (and the oneshot sender dropped) if no response arrives within
-    /// `pending_timeout`.
+    /// Create a new transport with a custom pending-message timeout and the
+    /// default 1,000-entry pending cap.
+    #[must_use]
     pub fn with_timeout(pending_timeout: Duration) -> Self {
+        Self::with_limits(pending_timeout, DEFAULT_MAX_PENDING_HANDSHAKES)
+    }
+
+    /// Create a new transport with explicit pending timeout and maximum
+    /// concurrent pending registration limit.
+    #[must_use]
+    pub fn with_limits(pending_timeout: Duration, max_pending: usize) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         Self {
-            pending: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(1),
             incoming_tx: tx,
-            incoming_rx: std::sync::Mutex::new(Some(rx)),
+            incoming_rx: Mutex::new(Some(rx)),
             pending_timeout,
+            max_pending: max_pending.max(1),
         }
     }
 
     /// Return the configured pending-message timeout.
+    #[must_use]
     pub fn pending_timeout(&self) -> Duration {
         self.pending_timeout
     }
 
-    /// Register a pending request by nonce, returning a oneshot receiver
-    /// that will resolve when the Peer sends a response for this nonce.
+    /// Return the configured maximum number of concurrent pending registrations.
+    #[must_use]
+    pub fn max_pending(&self) -> usize {
+        self.max_pending
+    }
+
+    /// Return the current number of pending registrations.
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Register a bounded pending waiter by nonce, returning an RAII
+    /// [`PendingRegistration`] that removes its exact registration on drop.
     ///
-    /// A background timeout task is spawned: if no matching `send()` arrives
-    /// within `pending_timeout`, the entry is removed from the pending map
-    /// and the oneshot sender is dropped (awaiting side sees `RecvError`).
-    /// If `register_pending` is called again with the same key, the previous
-    /// timeout task is aborted and the previous sender is dropped before the
-    /// new one is installed (mirrors TS line 630 cleanup-then-reinstall).
+    /// Does not spawn any background timer tasks and is immune to ABA removal
+    /// races.
+    ///
+    /// # Errors
+    /// Returns [`AuthMiddlewareError::CapacityExceeded`] (`503 ERR_AUTH_CAPACITY`)
+    /// when `max_pending` is reached for a new key.
+    pub fn try_register_pending(
+        &self,
+        nonce: String,
+    ) -> Result<PendingRegistration, AuthMiddlewareError> {
+        let (tx, rx) = oneshot::channel();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+
+        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.contains_key(&nonce) && guard.len() >= self.max_pending {
+            return Err(AuthMiddlewareError::CapacityExceeded);
+        }
+
+        let entry = PendingEntry {
+            id,
+            sender: tx,
+            timeout_handle: None,
+        };
+        if let Some(old) = guard.insert(nonce.clone(), entry) {
+            if let Some(handle) = old.timeout_handle {
+                handle.abort();
+            }
+        }
+        drop(guard);
+
+        Ok(PendingRegistration {
+            pending: Arc::clone(&self.pending),
+            key: nonce,
+            id,
+            rx: Some(rx),
+            timeout: self.pending_timeout,
+        })
+    }
+
+    /// Register a pending request by nonce, returning a oneshot receiver that
+    /// resolves when the `Peer` sends a response for this nonce.
+    ///
+    /// Prefer [`Self::try_register_pending`] for handshake handlers: this
+    /// compatibility helper spawns a timeout cleanup task (protected against
+    /// ABA races by monotonic registration IDs) and returns an immediately
+    /// closed receiver if `max_pending` is saturated.
+    #[allow(clippy::unused_async)]
     pub async fn register_pending(&self, nonce: String) -> oneshot::Receiver<AuthMessage> {
         let (tx, rx) = oneshot::channel();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
 
-        // Spawn the timeout task. The abort-before-unlock ordering in
-        // register_pending (abort called while the pending-map mutex is still
-        // held, before inserting the new entry) ensures this task can never
-        // remove a freshly re-registered entry for the same key: a sleeping
-        // tokio task will never wake after `abort()`.
-        let pending = self.pending.clone();
+        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.contains_key(&nonce) && guard.len() >= self.max_pending {
+            drop(tx);
+            return rx;
+        }
+
+        let pending = Arc::clone(&self.pending);
         let key = nonce.clone();
         let timeout_duration = self.pending_timeout;
         let handle = tokio::spawn(async move {
             tokio::time::sleep(timeout_duration).await;
-            // Remove the entry so the awaiting side's `rx.await` resolves
-            // with `RecvError` (sender dropped). We only remove if the key
-            // still maps to an entry — a successful `send()` would have
-            // already removed it (and aborted us before we got here, but
-            // the abort is racy with the final poll, so we double-check).
-            let mut guard = pending.lock().await;
-            guard.remove(&key);
-            // Dropping `guard` + entry here closes the oneshot sender.
+            let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if map.get(&key).is_some_and(|e| e.id == id) {
+                map.remove(&key);
+            }
         });
         let timeout_handle = handle.abort_handle();
 
         let entry = PendingEntry {
+            id,
             sender: tx,
-            timeout_handle,
+            timeout_handle: Some(timeout_handle),
         };
-
-        // Insert and, if a previous entry existed for this key, abort its
-        // timeout so it doesn't fire against the new registration.
-        let mut guard = self.pending.lock().await;
         if let Some(old) = guard.insert(nonce, entry) {
-            old.timeout_handle.abort();
-            // Dropping `old.sender` closes any prior waiter with RecvError.
+            if let Some(old_handle) = old.timeout_handle {
+                old_handle.abort();
+            }
         }
         drop(guard);
 
         rx
     }
 
-    /// Feed an incoming auth message to the Peer's subscription channel.
+    /// Feed an incoming auth message to the Peer's subscription channel with
+    /// bounded backpressure timeout.
+    ///
+    /// # Errors
+    /// Returns [`AuthMiddlewareError::CapacityExceeded`] if the inbound peer
+    /// queue remains full past `pending_timeout`, or
+    /// [`AuthMiddlewareError::Transport`] if the channel is closed.
     pub async fn feed_incoming(&self, message: AuthMessage) -> Result<(), AuthMiddlewareError> {
-        self.incoming_tx.send(message).await.map_err(|e| {
-            AuthMiddlewareError::Transport(format!("failed to send incoming message: {e}"))
-        })
+        self.incoming_tx
+            .send_timeout(message, self.pending_timeout)
+            .await
+            .map_err(|e| match e {
+                mpsc::error::SendTimeoutError::Timeout(_) => AuthMiddlewareError::CapacityExceeded,
+                mpsc::error::SendTimeoutError::Closed(_) => {
+                    AuthMiddlewareError::Transport("incoming peer channel closed".to_string())
+                }
+            })
     }
 }
 
 #[async_trait]
-impl Transport for ActixTransport {
+impl Transport for AxumTransport {
     async fn send(&self, message: AuthMessage) -> Result<(), AuthError> {
-        // Extract the correlation key from the message.
         // The Peer sets your_nonce on outgoing messages to correlate with the
         // original request nonce. Fall back to initial_nonce if your_nonce is absent.
         let key = message
@@ -166,13 +307,18 @@ impl Transport for ActixTransport {
             })?
             .to_string();
 
-        let entry = self.pending.lock().await.remove(&key).ok_or_else(|| {
-            AuthError::TransportError(format!("no pending request for nonce: {key}"))
-        })?;
+        let entry = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key)
+            .ok_or_else(|| {
+                AuthError::TransportError(format!("no pending request for nonce: {key}"))
+            })?;
 
-        // Cancel the timeout task so it doesn't later try to remove an
-        // entry we already claimed (harmless, but avoids wasted wakeups).
-        entry.timeout_handle.abort();
+        if let Some(handle) = entry.timeout_handle {
+            handle.abort();
+        }
 
         // Deliver the message. If the receiver was dropped, ignore the error.
         let _ = entry.sender.send(message);
@@ -180,11 +326,20 @@ impl Transport for ActixTransport {
     }
 
     fn subscribe(&self) -> mpsc::Receiver<AuthMessage> {
-        self.incoming_rx
+        if let Some(rx) = self
+            .incoming_rx
             .lock()
-            .expect("incoming_rx mutex poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
-            .expect("subscribe() can only be called once")
+        {
+            rx
+        } else {
+            tracing::error!(
+                "AxumTransport::subscribe() called more than once; returning closed receiver"
+            );
+            let (_tx, rx) = mpsc::channel(1);
+            rx
+        }
     }
 }
 
@@ -394,14 +549,14 @@ mod tests {
         }
     }
 
-    /// Helper: create a minimal AuthMessage with given your_nonce.
+    /// Helper: create a minimal `AuthMessage` with given `your_nonce`.
     fn make_message(your_nonce: Option<&str>) -> AuthMessage {
         AuthMessage {
             version: "0.1".to_string(),
             message_type: MessageType::General,
             identity_key: "test-key".to_string(),
             nonce: Some("my-nonce".to_string()),
-            your_nonce: your_nonce.map(|s| s.to_string()),
+            your_nonce: your_nonce.map(ToString::to_string),
             initial_nonce: None,
             certificates: None,
             requested_certificates: None,
@@ -412,7 +567,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_transport_send_subscribe() {
-        let transport = ActixTransport::new();
+        let transport = AxumTransport::new();
         let mut rx = transport.subscribe();
 
         let msg = make_message(None);
@@ -424,7 +579,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_oneshot_correlation() {
-        let transport = ActixTransport::new();
+        let transport = AxumTransport::new();
         let oneshot_rx = transport.register_pending("nonce1".to_string()).await;
 
         let msg = make_message(Some("nonce1"));
@@ -436,33 +591,31 @@ mod tests {
 
     #[tokio::test]
     async fn test_send_no_pending() {
-        let transport = ActixTransport::new();
+        let transport = AxumTransport::new();
         let msg = make_message(Some("unknown-nonce"));
         let result = transport.send(msg).await;
         assert!(result.is_err());
     }
 
-    #[test]
-    #[should_panic(expected = "subscribe() can only be called once")]
-    fn test_subscribe_once() {
-        let transport = ActixTransport::new();
+    #[tokio::test]
+    async fn test_subscribe_twice_does_not_panic_and_returns_closed_receiver() {
+        let transport = AxumTransport::new();
         let _rx1 = transport.subscribe();
-        let _rx2 = transport.subscribe(); // should panic
+        let mut rx2 = transport.subscribe();
+        assert!(
+            rx2.recv().await.is_none(),
+            "second subscribe() must return a closed receiver instead of panicking"
+        );
     }
 
     #[tokio::test]
     async fn test_peer_shared_state() {
-        let transport = Arc::new(ActixTransport::new());
+        let transport = Arc::new(AxumTransport::new());
         let peer = Peer::new(MockWallet, transport.clone());
-        // Peer is now fully interior-mutable: shareable directly via Arc<Peer>
-        // with NO outer Mutex. Every method takes &self.
         let shared_peer = Arc::new(peer);
 
-        // Clone into a spawned task to prove Send + Sync
         let peer_clone = shared_peer.clone();
         let handle = tokio::spawn(async move {
-            // If this compiles and runs, Peer is shareable via Arc<Peer>
-            // and callable concurrently with only &self.
             let _ = peer_clone.session_by_identifier("none").await;
             true
         });
@@ -472,32 +625,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_register_pending_times_out_after_duration() {
-        // Short (100ms) timeout: if we never send, the receiver must resolve
-        // with a RecvError (sender dropped) once the timeout fires.
-        let transport = ActixTransport::with_timeout(Duration::from_millis(100));
+        let transport = AxumTransport::with_timeout(Duration::from_millis(100));
         let rx = transport.register_pending("lost-nonce".to_string()).await;
 
-        // Wait long enough for the timeout to fire + map entry removal.
         let result = tokio::time::timeout(Duration::from_millis(500), rx).await;
-
-        // Outer timeout must NOT fire — the inner rx should have resolved.
         let rx_result = result.expect("inner rx did not resolve before outer timeout");
-        // Sender was dropped by the timeout task -> RecvError.
         assert!(
             rx_result.is_err(),
             "expected RecvError after timeout fired, got {rx_result:?}"
         );
-
-        // Pending map must be cleaned up.
-        assert!(transport.pending.lock().await.is_empty());
+        assert_eq!(transport.pending_len(), 0);
     }
 
     #[tokio::test]
     async fn test_timeout_is_aborted_on_successful_send() {
-        // 500ms timeout, immediate send: receiver should see the message,
-        // and after sleeping past the original timeout nothing else should
-        // have fired.
-        let transport = ActixTransport::with_timeout(Duration::from_millis(500));
+        let transport = AxumTransport::with_timeout(Duration::from_millis(500));
         let rx = transport.register_pending("nonce-ok".to_string()).await;
 
         let msg = make_message(Some("nonce-ok"));
@@ -506,31 +648,16 @@ mod tests {
         let received = rx.await.expect("expected message, not timeout");
         assert_eq!(received.your_nonce.as_deref(), Some("nonce-ok"));
 
-        // Sleep past the original timeout to make sure no lingering task
-        // causes panics or side effects.
         tokio::time::sleep(Duration::from_millis(600)).await;
-
-        // Pending map is still empty.
-        assert!(transport.pending.lock().await.is_empty());
+        assert_eq!(transport.pending_len(), 0);
     }
 
     #[tokio::test]
     async fn test_reregister_cancels_old_timeout() {
-        // First registration with a long timeout (10s). If it ever fired in
-        // this test, the test would hang — so proving the re-registration
-        // wins is the point.
-        let transport = ActixTransport::with_timeout(Duration::from_secs(10));
+        let transport = AxumTransport::with_timeout(Duration::from_secs(10));
         let rx_old = transport.register_pending("dup-key".to_string()).await;
-
-        // Re-register the same key on a transport configured with a shorter
-        // timeout. We can't change `pending_timeout` mid-flight, so spin up
-        // a second transport to demonstrate the "shorter timeout wins"
-        // behaviour directly; for the same-transport re-registration we
-        // verify the old waiter's sender was dropped and the new one is live.
         let rx_new = transport.register_pending("dup-key".to_string()).await;
 
-        // The old receiver must see RecvError (sender was dropped on
-        // re-registration).
         let old_result = tokio::time::timeout(Duration::from_millis(200), rx_old)
             .await
             .expect("old rx should resolve immediately after re-registration");
@@ -539,46 +666,71 @@ mod tests {
             "old rx should see RecvError after re-registration"
         );
 
-        // The new receiver is still pending; send fulfils it.
         let msg = make_message(Some("dup-key"));
         transport.send(msg).await.unwrap();
         let received = rx_new.await.expect("new rx should receive the message");
         assert_eq!(received.your_nonce.as_deref(), Some("dup-key"));
 
-        // Now repeat on a short-timeout transport to show the freshly
-        // installed timeout also supersedes the old one.
-        let short = ActixTransport::with_timeout(Duration::from_millis(100));
+        let short = AxumTransport::with_timeout(Duration::from_millis(100));
         let _rx_first = short.register_pending("k".to_string()).await;
         let rx_second = short.register_pending("k".to_string()).await;
 
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        // After 300ms the fresh 100ms timeout has fired; new rx sees
-        // RecvError and the map is empty.
         let second_result = tokio::time::timeout(Duration::from_millis(50), rx_second)
             .await
             .expect("second rx should have resolved via timeout");
         assert!(second_result.is_err());
-        assert!(short.pending.lock().await.is_empty());
+        assert_eq!(short.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_try_register_pending_enforces_capacity_and_raii_cleanup() {
+        let transport = AxumTransport::with_limits(Duration::from_secs(5), 2);
+        let guard1 = transport.try_register_pending("k1".to_string()).unwrap();
+        let guard2 = transport.try_register_pending("k2".to_string()).unwrap();
+        assert_eq!(transport.pending_len(), 2);
+
+        // Third distinct key must be rejected with CapacityExceeded (503).
+        let err = transport
+            .try_register_pending("k3".to_string())
+            .err()
+            .expect("must reject when pending cap reached");
+        assert!(matches!(err, AuthMiddlewareError::CapacityExceeded));
+
+        // Dropping guard1 frees capacity synchronously without ABA issues.
+        drop(guard1);
+        assert_eq!(transport.pending_len(), 1);
+        let guard3 = transport.try_register_pending("k3".to_string()).unwrap();
+        assert_eq!(transport.pending_len(), 2);
+
+        // Replacing k2 and dropping the old guard must NOT remove the new k2!
+        let guard2_new = transport.try_register_pending("k2".to_string()).unwrap();
+        drop(guard2);
+        assert_eq!(transport.pending_len(), 2);
+
+        transport.send(make_message(Some("k2"))).await.unwrap();
+        let received = guard2_new.recv_with_timeout().await.unwrap();
+        assert_eq!(received.your_nonce.as_deref(), Some("k2"));
+
+        drop(guard3);
+        assert_eq!(transport.pending_len(), 0);
     }
 
     #[tokio::test]
     async fn test_default_timeout_is_30s() {
-        // Smoke test: default constructor uses the 30-second constant.
-        let transport = ActixTransport::new();
+        let transport = AxumTransport::new();
         assert_eq!(transport.pending_timeout(), Duration::from_secs(30));
+        assert_eq!(transport.max_pending(), DEFAULT_MAX_PENDING_HANDSHAKES);
 
-        let default_transport = ActixTransport::default();
+        let default_transport = AxumTransport::default();
         assert_eq!(default_transport.pending_timeout(), Duration::from_secs(30));
-
-        // And the public constant matches.
         assert_eq!(DEFAULT_PENDING_TIMEOUT, Duration::from_secs(30));
     }
 
     #[tokio::test]
     async fn test_send_no_nonce_returns_error() {
-        let transport = ActixTransport::new();
-        // Message with no your_nonce and no initial_nonce
+        let transport = AxumTransport::new();
         let msg = AuthMessage {
             version: "0.1".to_string(),
             message_type: MessageType::General,
