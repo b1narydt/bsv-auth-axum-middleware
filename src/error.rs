@@ -106,14 +106,23 @@ fn map_bsv_sdk_error(
         bsv::auth::AuthError::AuthFailed(_)
         | bsv::auth::AuthError::InvalidSignature(_)
         | bsv::auth::AuthError::InvalidNonce(_)
-        | bsv::auth::AuthError::ReplayDetected(_)
-        | bsv::auth::AuthError::Wallet(
-            bsv::wallet::WalletError::InvalidSignature | bsv::wallet::WalletError::InvalidHmac,
-        ) => (
+        | bsv::auth::AuthError::ReplayDetected(_) => (
             StatusCode::UNAUTHORIZED,
             "ERR_AUTH_FAILED",
             "Authentication failed",
         ),
+        bsv::auth::AuthError::Wallet(w)
+            if matches!(
+                std::borrow::Borrow::<bsv::wallet::WalletError>::borrow(w),
+                bsv::wallet::WalletError::InvalidSignature | bsv::wallet::WalletError::InvalidHmac
+            ) =>
+        {
+            (
+                StatusCode::UNAUTHORIZED,
+                "ERR_AUTH_FAILED",
+                "Authentication failed",
+            )
+        }
         bsv::auth::AuthError::InvalidMessage(_) | bsv::auth::AuthError::SerializationError(_) => (
             StatusCode::BAD_REQUEST,
             "ERR_AUTH_MALFORMED",
