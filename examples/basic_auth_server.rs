@@ -33,11 +33,24 @@ use tokio::net::TcpListener;
 use bsv::auth::peer::Peer;
 use bsv::primitives::private_key::PrivateKey;
 use bsv::wallet::error::WalletError;
-use bsv::wallet::interfaces::*;
+use bsv::wallet::interfaces::{
+    AbortActionArgs, AbortActionResult, AcquireCertificateArgs, AuthenticatedResult, Certificate,
+    CreateActionArgs, CreateActionResult, CreateHmacArgs, CreateHmacResult, CreateSignatureArgs,
+    CreateSignatureResult, DecryptArgs, DecryptResult, DiscoverByAttributesArgs,
+    DiscoverByIdentityKeyArgs, DiscoverCertificatesResult, EncryptArgs, EncryptResult,
+    GetHeaderArgs, GetHeaderResult, GetHeightResult, GetNetworkResult, GetPublicKeyArgs,
+    GetPublicKeyResult, GetVersionResult, InternalizeActionArgs, InternalizeActionResult,
+    ListActionsArgs, ListActionsResult, ListCertificatesArgs, ListCertificatesResult,
+    ListOutputsArgs, ListOutputsResult, ProveCertificateArgs, ProveCertificateResult,
+    RelinquishCertificateArgs, RelinquishCertificateResult, RelinquishOutputArgs,
+    RelinquishOutputResult, RevealCounterpartyKeyLinkageArgs, RevealCounterpartyKeyLinkageResult,
+    RevealSpecificKeyLinkageArgs, RevealSpecificKeyLinkageResult, SignActionArgs, SignActionResult,
+    VerifyHmacArgs, VerifyHmacResult, VerifySignatureArgs, VerifySignatureResult, WalletInterface,
+};
 use bsv::wallet::proto_wallet::ProtoWallet;
 
 use bsv_auth_axum_middleware::{
-    ActixTransport, AuthLayer, AuthMiddlewareConfigBuilder, Authenticated,
+    AuthLayer, AuthMiddlewareConfigBuilder, Authenticated, AxumTransport,
 };
 
 // ---------------------------------------------------------------------------
@@ -321,7 +334,7 @@ async fn main() -> std::io::Result<()> {
     let wallet = ExampleWallet::new(server_key);
 
     // Create the transport and peer for BRC-103/104 protocol handling.
-    let transport = Arc::new(ActixTransport::new());
+    let transport = Arc::new(AxumTransport::new());
     let peer = Arc::new(Peer::new(wallet.clone(), transport.clone()));
 
     // Build the middleware configuration.
@@ -337,7 +350,7 @@ async fn main() -> std::io::Result<()> {
         .await
         .expect("failed to build auth layer");
 
-    println!("Starting BRC-31 auth server on 127.0.0.1:8080");
+    println!("Starting BRC-103/104 auth server on 127.0.0.1:8080");
 
     // Build the axum Router with routes wrapped by the auth layer.
     let app = Router::new()

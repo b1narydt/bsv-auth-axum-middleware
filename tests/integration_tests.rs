@@ -1,9 +1,9 @@
 //! Integration tests for BRC-103/104 authentication middleware.
 //!
 //! Tests use axum test servers with sequential execution. Each test creates
-//! its own AuthFetch client instance (fresh client, matching the TS test pattern).
+//! its own `AuthFetch` client instance (fresh client, matching the TS test pattern).
 //!
-//! Ported from actix integration_tests.rs — test names preserved exactly.
+//! Ported from actix `integration_tests.rs` — test names preserved exactly.
 
 mod common;
 
@@ -86,8 +86,8 @@ async fn test_01_simple_post_with_json() {
 
 /// Test 1b: Error 500 response with auth headers.
 ///
-/// Mirrors TS integration.test.ts Test 1b:
-///   POST /error-500, expect 500 with ERR_BAD_THING code.
+/// Mirrors TS `integration.test.ts` Test 1b:
+///   POST `/error-500`, expect 500 with `ERR_BAD_THING` code.
 ///   Validates that error responses are still signed and returned with auth headers.
 #[tokio::test]
 async fn test_01b_error_500() {
@@ -655,12 +655,12 @@ async fn test_12_server_restart() {
 /// Test 14: Stale session recovery (TS Test 14).
 ///
 /// Validates that a client can recover when the server's session state is lost.
-/// Since Peer's SessionManager cannot be cleared externally, this test uses
+/// Since Peer's `SessionManager` cannot be cleared externally, this test uses
 /// server re-creation (Option B from the plan) to simulate session loss.
 ///
-/// 1. AuthFetch makes successful request (session established)
+/// 1. `AuthFetch` makes successful request (session established)
 /// 2. "Server restart" via new server creation (all sessions lost)
-/// 3. Same AuthFetch identity key connects to new server
+/// 3. Same `AuthFetch` identity key connects to new server
 /// 4. Must succeed within timeout (no infinite hang)
 #[tokio::test]
 async fn test_14_stale_session_recovery() {
@@ -727,9 +727,9 @@ async fn test_14_stale_session_recovery() {
             Ok(Err(e)) => {
                 panic!("[test_14] Auth fetch failed after session reset: {e:?}");
             }
-            Err(_) => {
+            Err(elapsed) => {
                 panic!(
-                    "[test_14] TIMEOUT: Client hung for >10s trying to recover from stale session"
+                    "[test_14] TIMEOUT ({elapsed}): Client hung for >10s trying to recover from stale session"
                 );
             }
         }
@@ -846,9 +846,9 @@ fn test_server_peer_outlives_creator_runtime() {
 
 /// Test: Concurrent authenticated requests all succeed.
 ///
-/// Validates that Arc<Mutex<Peer>> works correctly under concurrent
+/// Validates that `Arc<Mutex<Peer>>` works correctly under concurrent
 /// authenticated requests. Spawns 5 concurrent tasks, each with its own
-/// MockWallet and AuthFetch, all hitting the same server.
+/// `MockWallet` and `AuthFetch`, all hitting the same server.
 #[tokio::test]
 async fn test_concurrent_authenticated_requests() {
     init_tracing();

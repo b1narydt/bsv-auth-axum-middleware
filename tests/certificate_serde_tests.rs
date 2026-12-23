@@ -1,6 +1,6 @@
 //! Parity check: `bsv::wallet::interfaces::Certificate` must round-trip through
 //! the TS `auth-express-middleware` wire format (camelCase field names) without
-//! loss. Guards against silent snake_case leaks that would break wire compat
+//! loss. Guards against silent `snake_case` leaks that would break wire compat
 //! with TS peers.
 
 use bsv::wallet::interfaces::Certificate;

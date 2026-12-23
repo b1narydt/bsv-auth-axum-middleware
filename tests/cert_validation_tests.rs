@@ -232,6 +232,8 @@ async fn test_valid_trusted_cert_releases_and_surfaces() {
 
 #[tokio::test]
 async fn test_unrequested_type_is_rejected() {
+    use base64::Engine;
+
     let certifier = ProtoWallet::new(PrivateKey::from_random().unwrap());
     let subject_pk = PrivateKey::from_random().unwrap();
     let subject_pub = subject_pk.to_public_key();
@@ -240,7 +242,6 @@ async fn test_unrequested_type_is_rejected() {
 
     // Requested types contains a DIFFERENT type id.
     let mut types = HashMap::new();
-    use base64::Engine;
     let other_type = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
     types.insert(other_type, vec!["firstName".to_string()]);
 
@@ -259,9 +260,9 @@ async fn test_unrequested_type_is_rejected() {
 async fn test_empty_trusted_set_means_gate_not_engaged() {
     use bsv_auth_axum_middleware::config::AuthMiddlewareConfigBuilder;
     use bsv_auth_axum_middleware::middleware::AuthLayer;
-    use bsv_auth_axum_middleware::transport::ActixTransport;
+    use bsv_auth_axum_middleware::transport::AxumTransport;
 
-    let transport = std::sync::Arc::new(ActixTransport::new());
+    let transport = std::sync::Arc::new(AxumTransport::new());
     let wallet = common::mock_wallet::MockWallet::new(PrivateKey::from_random().unwrap());
     let peer = std::sync::Arc::new(bsv::auth::peer::Peer::new(
         wallet.clone(),
@@ -321,7 +322,7 @@ async fn test_f1_session_without_valid_cert_does_not_pass() {
 
 // ---------------------------------------------------------------------------
 
-/// The compressed-hex identity key of a ProtoWallet certifier.
+/// The compressed-hex identity key of a `ProtoWallet` certifier.
 async fn certifier_hex(certifier: &ProtoWallet) -> String {
     use bsv::wallet::interfaces::{GetPublicKeyArgs, WalletInterface};
     let r = certifier
