@@ -1433,22 +1433,29 @@ impl CertificateGate {
             )
         };
         let nonce = message.your_nonce.clone().ok_or_else(reject)?;
-        let identity = peer
-            .session_peer_identity_for(&nonce)
-            .await
-            .ok_or_else(reject)?;
         let session = peer
             .session_by_identifier(&nonce)
             .await
             .ok_or_else(reject)?;
+        // In bsv-sdk 0.8.1+, responder sessions start with `is_authenticated = false`
+        // until the initiator's first signature-verified frame (`certificateResponse`
+        // or `general`) promotes the session inside `dispatch_message`. Pre-dispatch
+        // therefore mirrors `Peer::session_accepts_signed_inbound`, while post-dispatch
+        // below (and `stage_authorized_session_batch`) still requires `is_authenticated`
+        // and `session_peer_identity_for`.
+        let session_accepts_signed = session.is_authenticated || !session.peer_nonce.is_empty();
         if session.session_nonce != nonce
-            || !session.is_authenticated
-            || !identity.eq_ignore_ascii_case(&message.identity_key)
+            || !session_accepts_signed
+            || session.peer_identity_key.is_empty()
+            || !session
+                .peer_identity_key
+                .eq_ignore_ascii_case(&message.identity_key)
             || !session.certificates_required
             || session.requested_certificates.is_none()
         {
             return Err(reject());
         }
+        let identity = session.peer_identity_key.clone();
         // A missing `certificates` field is malformed; an empty one is a
         // proof batch the blocking authorizer decides.
         let certs = message.certificates.as_ref().ok_or_else(reject)?;

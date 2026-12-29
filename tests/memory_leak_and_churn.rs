@@ -1691,7 +1691,7 @@ async fn r3_p2_3_certificate_response_exceeding_max_count_fails_fast_with_400() 
     )
     .await
     .unwrap();
-    let sample = VerifiableCertificate::new(master.certificate, IndexMap::new());
+    let sample = VerifiableCertificate::new(master.certificate.clone(), IndexMap::new());
     let oversized_certs = vec![sample; MAX_CERTIFICATES_PER_MESSAGE + 1];
 
     let (_, server_nonce) = handshake(&app, &client_id, &make_nonce(140)).await;

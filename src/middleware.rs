@@ -1918,7 +1918,9 @@ async fn handle_certificate_request_handshake<W: WalletInterface + Clone + 'stat
         ))
         .into_response();
     };
-    if !session.is_authenticated
+    let session_accepts_signed = session.is_authenticated || !session.peer_nonce.is_empty();
+    if !session_accepts_signed
+        || session.peer_identity_key.is_empty()
         || !session
             .peer_identity_key
             .eq_ignore_ascii_case(&auth_msg.identity_key)
