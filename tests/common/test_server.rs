@@ -1,6 +1,6 @@
 //! In-process axum server bootstrapper for integration tests.
 //!
-//! Mirrors actix test_server.rs routes exactly. Each spawned server binds
+//! Mirrors actix `test_server.rs` routes exactly. Each spawned server binds
 //! to a random OS port, returns its base URL, and is torn down when the
 //! returned handle is dropped (or the test process exits for leaked servers).
 
@@ -24,7 +24,7 @@ use bsv::auth::peer::Peer;
 use bsv::primitives::private_key::PrivateKey;
 use bsv::wallet::interfaces::{CertificateType, GetPublicKeyArgs, WalletInterface};
 use bsv_auth_axum_middleware::{
-    ActixTransport, AuthLayer, AuthMiddlewareConfigBuilder, Authenticated, OnCertificatesReceived,
+    AuthLayer, AuthMiddlewareConfigBuilder, Authenticated, AxumTransport, OnCertificatesReceived,
 };
 use indexmap::IndexMap;
 
@@ -39,7 +39,7 @@ use super::mock_wallet::MockWallet;
 /// The spawned task is aborted when this handle is dropped, so in-process
 /// servers are cleaned up even if tests fail. For servers that should persist
 /// for the lifetime of the test process, use `std::mem::forget` (leak) just
-/// as actix's test_server does.
+/// as actix's `test_server` does.
 pub struct TestServerHandle {
     pub base_url: String,
     task: JoinHandle<()>,
@@ -66,7 +66,7 @@ impl Drop for TestServerHandle {
 /// runtime — each `#[tokio::test]` creates a fresh runtime on each invocation,
 /// so spawning into the test runtime would not persist the server across tests.
 /// Running in a dedicated thread avoids that lifetime problem while keeping the
-/// axum::serve loop alive for the process lifetime (the thread is leaked via
+/// `axum::serve` loop alive for the process lifetime (the thread is leaked via
 /// `std::thread::spawn` without joining, matching the actix `std::mem::forget`
 /// pattern).
 pub async fn create_test_server() -> String {
@@ -88,7 +88,7 @@ pub async fn create_test_server() -> String {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("create server runtime");
         rt.block_on(async move {
-            let transport = Arc::new(ActixTransport::new());
+            let transport = Arc::new(AxumTransport::new());
             let peer = Arc::new(Peer::new(server_wallet.clone(), transport.clone()));
             let config = AuthMiddlewareConfigBuilder::new()
                 .wallet(server_wallet)
@@ -192,7 +192,7 @@ async fn handler_query(_auth: Authenticated, req: Request) -> impl IntoResponse 
 
 async fn handler_custom_headers(_auth: Authenticated, headers: HeaderMap) -> impl IntoResponse {
     println!("[handler] GET /custom-headers");
-    for (name, value) in headers.iter() {
+    for (name, value) in &headers {
         println!("  header: {name} = {value:?}");
     }
     axum::Json(serde_json::json!({"status": "headers received"}))
@@ -202,23 +202,24 @@ async fn handler_custom_headers(_auth: Authenticated, headers: HeaderMap) -> imp
 // Certificate test server (mirrors create_cert_test_server from actix)
 // ---------------------------------------------------------------------------
 
-/// Context returned by create_cert_test_server for test assertions.
+/// Context returned by `create_cert_test_server` for test assertions.
 pub struct CertTestContext {
-    /// Base URL of the cert test server (e.g., "http://127.0.0.1:54321").
+    /// Base URL of the cert test server (e.g., `http://127.0.0.1:54321`).
     pub server_base_url: String,
-    /// Shared storage for certificates received via the onCertificatesReceived callback.
+    /// Shared storage for certificates received via the `onCertificatesReceived` callback.
     pub certs_received: Arc<tokio::sync::Mutex<Vec<VerifiableCertificate>>>,
 }
 
-/// Create a certificate-protected axum test server mirroring actix create_cert_test_server.
+/// Create a certificate-protected axum test server mirroring actix `create_cert_test_server`.
 ///
 /// The server:
-/// 1. Has a server wallet with a MasterCertificate issued by a known certifier
-/// 2. Configures certificatesToRequest to request certs from clients
-/// 3. Has an onCertificatesReceived callback that stores received certs
-/// 4. Serves /cert-protected-endpoint that checks if certs were received
+/// 1. Has a server wallet with a `MasterCertificate` issued by a known certifier
+/// 2. Configures `certificatesToRequest` to request certs from clients
+/// 3. Has an `onCertificatesReceived` callback that stores received certs
+/// 4. Serves `/cert-protected-endpoint` that checks if certs were received
 ///
-/// The server task is leaked (like create_test_server) for static lifetime.
+/// The server task is leaked (like `create_test_server`) for static lifetime.
+#[allow(clippy::too_many_lines)]
 pub async fn create_cert_test_server() -> CertTestContext {
     let server_key = PrivateKey::from_random().expect("failed to generate server key");
     let server_wallet = MockWallet::new(server_key);
@@ -332,7 +333,7 @@ pub async fn create_cert_test_server() -> CertTestContext {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("create cert server runtime");
         rt.block_on(async move {
-            let transport = Arc::new(ActixTransport::new());
+            let transport = Arc::new(AxumTransport::new());
             let peer = Arc::new(Peer::new(server_wallet.clone(), transport.clone()));
             let config = AuthMiddlewareConfigBuilder::new()
                 .wallet(server_wallet)
@@ -398,7 +399,14 @@ async fn handler_cert_protected(
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
     let store = certs.lock().await;
-    if !store.is_empty() {
+    if store.is_empty() {
+        println!("[handler] No certificates received yet");
+        (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({"message": "You must have certs!"})),
+        )
+            .into_response()
+    } else {
         println!(
             "[handler] Certificates present: {} certs received",
             store.len()
@@ -406,13 +414,6 @@ async fn handler_cert_protected(
         (
             StatusCode::OK,
             axum::Json(serde_json::json!({"message": "You have certs!"})),
-        )
-            .into_response()
-    } else {
-        println!("[handler] No certificates received yet");
-        (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({"message": "You must have certs!"})),
         )
             .into_response()
     }

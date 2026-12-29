@@ -5,6 +5,7 @@
 //! generic over `W: WalletInterface` for zero-cost static dispatch.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bsv::auth::certificates::VerifiableCertificate;
 use bsv::auth::session_manager::SessionManager;
@@ -12,18 +13,66 @@ use bsv::auth::types::RequestedCertificateSet;
 use bsv::wallet::interfaces::WalletInterface;
 use futures_util::future::BoxFuture;
 
+use crate::certificate::DEFAULT_MAX_CERTIFICATE_WAITERS;
 use crate::error::AuthMiddlewareError;
+
+/// Default maximum size of an authenticated general HTTP request body (8 MiB),
+/// matching TS `auth-express-middleware` `DEFAULT_MAX_REQUEST_BYTES`.
+pub const DEFAULT_MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+
+/// Default maximum size of a `/.well-known/auth` handshake body (1 MiB).
+pub const DEFAULT_MAX_HANDSHAKE_BYTES: usize = 1024 * 1024;
+
+/// Default maximum size of a buffered HTTP response body for BRC-104 signing
+/// (8 MiB), matching TS `auth-express-middleware` `DEFAULT_MAX_RESPONSE_BYTES`.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Default global cap on concurrent buffered request/handshake/response body
+/// bytes across all in-flight requests (64 MiB), matching TS `rawRequestBody.ts`.
+pub const DEFAULT_MAX_TOTAL_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default timeout for reading an HTTP request or handshake body (30 seconds).
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default maximum number of concurrent HTTP body streams actively being read
+/// across requests, handshakes, and buffered responses (`503 ERR_AUTH_CAPACITY`
+/// once exceeded), mirroring TS `rawRequestBody.ts` `maxPending`.
+pub const DEFAULT_MAX_CONCURRENT_BODY_READS: usize = 1_000;
+
+/// Default per-session replay seen-nonce cap used by
+/// [`AuthLayer::from_config_standalone`](crate::middleware::AuthLayer::from_config_standalone)
+/// when no explicit [`SessionManager`] is supplied.
+///
+/// Bounding each session to 4,096 remembered nonces (25x smaller than the
+/// SDK's 100,000-entry default) avoids frequent BRC-103 re-handshake
+/// round-trips on high-RPS API clients while capping worst-case active-session
+/// replay memory across the SDK's 1,024-session table at roughly 420–500 MiB.
+/// Deployments with tighter RAM budgets can pass a custom [`SessionManager`]
+/// with a smaller seen-nonce cap via [`AuthMiddlewareConfigBuilder::session_manager`].
+pub const DEFAULT_STANDALONE_SEEN_NONCE_CAP: usize = 4_096;
+
+/// Default interval between background session/transport maintenance sweeps
+/// (30 seconds). Idle sweeps short-circuit when internal maps are empty.
+pub const DEFAULT_SESSION_REAP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Blocking admission decision returned by a [`CertificateAuthorizer`].
 ///
 /// `Accept` permits the SDK to complete certificate admission for the exact
 /// authenticated session and proof batch. `Reject` keeps that session closed
-/// and preserves the supplied reason for the signed HTTP refusal.
+/// and preserves the supplied reason for the HTTP `403 ERR_CERTIFICATE_REJECTED`
+/// response.
+///
+/// # Security — Client-Visible Rejection Reason
+///
+/// The string passed to [`CertificateAuthorizationDecision::Reject`] is emitted
+/// verbatim in the HTTP `403 ERR_CERTIFICATE_REJECTED` JSON `description` field.
+/// **Never** include internal database errors, SQL fragments, stack traces,
+/// internal hostnames, or sensitive key material in the rejection reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CertificateAuthorizationDecision {
     /// Admit the structurally valid certificate proof.
     Accept,
-    /// Refuse the proof with a caller-defined reason.
+    /// Refuse the proof with a **client-visible** static/sanitized reason string.
     Reject(String),
 }
 
@@ -32,6 +81,21 @@ pub enum CertificateAuthorizationDecision {
 /// The callback receives the authenticated peer identity and the exact batch
 /// of structurally valid certificates. Unlike [`OnCertificatesReceived`], it
 /// is awaited before the SDK grants certificate authority.
+///
+/// # Revocation Notice
+///
+/// Middleware structural validation checks subject binding, certifier trust,
+/// requested types, disclosed fields, and the certifier signature, but does
+/// **not** check on-chain UTXO revocation status for `cert.revocation_outpoint`.
+/// Applications requiring revocation enforcement MUST check
+/// `cert.revocation_outpoint` inside this authorizer before returning
+/// [`CertificateAuthorizationDecision::Accept`].
+///
+/// # Security — Client-Visible Rejection Reason
+///
+/// Any string returned inside [`CertificateAuthorizationDecision::Reject`] is
+/// forwarded verbatim to the HTTP client in the `403 ERR_CERTIFICATE_REJECTED`
+/// JSON `description` field. Keep rejection strings static and sanitized.
 pub type CertificateAuthorizer = Box<
     dyn Fn(
             String,
@@ -55,7 +119,9 @@ pub type OnCertificatesReceived =
 
 impl<W: WalletInterface> std::fmt::Debug for AuthMiddlewareConfig<W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let _ = &self.wallet;
         f.debug_struct("AuthMiddlewareConfig")
+            .field("wallet", &"<WalletInterface>")
             .field("allow_unauthenticated", &self.allow_unauthenticated)
             .field(
                 "certificates_to_request",
@@ -71,6 +137,23 @@ impl<W: WalletInterface> std::fmt::Debug for AuthMiddlewareConfig<W> {
                 "certificate_authorizer",
                 &self.certificate_authorizer.is_some(),
             )
+            .field(
+                "allow_application_managed_responses",
+                &self.allow_application_managed_responses,
+            )
+            .field("max_request_bytes", &self.max_request_bytes)
+            .field("max_handshake_bytes", &self.max_handshake_bytes)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_total_buffered_bytes", &self.max_total_buffered_bytes)
+            .field("max_concurrent_body_reads", &self.max_concurrent_body_reads)
+            .field("body_read_timeout", &self.body_read_timeout)
+            .field("certificate_wait_timeout", &self.certificate_wait_timeout)
+            .field("max_certificate_waiters", &self.max_certificate_waiters)
+            .field("session_reap_interval", &self.session_reap_interval)
+            .field(
+                "insert_owned_authenticated_extension",
+                &self.insert_owned_authenticated_extension,
+            )
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -79,11 +162,15 @@ impl<W: WalletInterface> std::fmt::Debug for AuthMiddlewareConfig<W> {
 /// Configuration for the BSV authentication middleware.
 ///
 /// Generic over `W: WalletInterface` for zero-cost static dispatch.
-/// WalletInterface uses `#[async_trait]` and is object-safe, but generics
+/// `WalletInterface` uses `#[async_trait]` and is object-safe, but generics
 /// are preferred to avoid dynamic dispatch overhead.
 pub struct AuthMiddlewareConfig<W: WalletInterface> {
-    /// The wallet implementation used for authentication operations.
-    #[allow(dead_code)]
+    /// The wallet implementation used for authentication operations when
+    /// constructing a standalone layer via
+    /// [`AuthLayer::from_config_standalone`](crate::middleware::AuthLayer::from_config_standalone).
+    ///
+    /// When using [`AuthLayer::from_config`](crate::middleware::AuthLayer::from_config)
+    /// with a caller-owned `Peer`, the peer's own wallet is used.
     pub wallet: W,
     /// Whether to allow unauthenticated requests to pass through.
     /// Defaults to `false`.
@@ -111,13 +198,70 @@ pub struct AuthMiddlewareConfig<W: WalletInterface> {
     ///
     /// [`AuthLayer::from_config`]: crate::middleware::AuthLayer::from_config
     pub trusted_certifiers: Vec<String>,
-    /// Optional session manager for tracking authenticated sessions.
+    /// Optional session manager for tracking authenticated sessions when
+    /// constructing a standalone layer via
+    /// [`AuthLayer::from_config_standalone`](crate::middleware::AuthLayer::from_config_standalone).
+    ///
+    /// Note: [`AuthLayer::from_config`](crate::middleware::AuthLayer::from_config)
+    /// accepts an externally constructed `Peer` and therefore logs a warning if
+    /// `session_manager` is also set here (prefer `from_config_standalone` or
+    /// `Peer::with_session_manager` directly).
     pub session_manager: Option<SessionManager>,
     /// Optional callback invoked when certificates are received from a peer.
     pub on_certificates_received: Option<Arc<OnCertificatesReceived>>,
     /// Blocking admission callback required whenever certificate gating is
     /// engaged by a non-empty [`Self::trusted_certifiers`] set.
     pub certificate_authorizer: Option<Arc<CertificateAuthorizer>>,
+    /// Whether handlers may opt individual responses out of complete-body
+    /// BRC-104 response signing by attaching
+    /// [`ApplicationManagedResponse`](crate::middleware::ApplicationManagedResponse).
+    /// Defaults to `false`.
+    pub allow_application_managed_responses: bool,
+    /// Maximum allowed byte size for authenticated general request bodies.
+    /// Defaults to [`DEFAULT_MAX_REQUEST_BYTES`] (8 MiB).
+    pub max_request_bytes: usize,
+    /// Maximum allowed byte size for `/.well-known/auth` handshake bodies.
+    /// Defaults to [`DEFAULT_MAX_HANDSHAKE_BYTES`] (1 MiB).
+    pub max_handshake_bytes: usize,
+    /// Maximum allowed byte size for buffered downstream responses signed with
+    /// BRC-104. Defaults to [`DEFAULT_MAX_RESPONSE_BYTES`] (8 MiB).
+    pub max_response_bytes: usize,
+    /// Maximum aggregate bytes buffered concurrently across all in-flight
+    /// requests and responses. Defaults to [`DEFAULT_MAX_TOTAL_BUFFERED_BYTES`] (64 MiB).
+    pub max_total_buffered_bytes: usize,
+    /// Maximum number of concurrent HTTP body streams actively being read.
+    /// Defaults to [`DEFAULT_MAX_CONCURRENT_BODY_READS`] (`1_000`).
+    pub max_concurrent_body_reads: usize,
+    /// Maximum duration spent reading an HTTP request or handshake body.
+    /// Defaults to [`DEFAULT_BODY_READ_TIMEOUT`] (30 seconds).
+    pub body_read_timeout: Duration,
+    /// How long a racing authenticated general request waits for a pending
+    /// session certificate proof to commit before returning signed `408
+    /// CERTIFICATE_TIMEOUT`.
+    ///
+    /// Defaults to [`Duration::ZERO`] (fail fast with signed `408`), preserving
+    /// immediate-refusal semantics; set to e.g. `Duration::from_secs(30)` to
+    /// enable TS/Go-style wait-gate suspension.
+    pub certificate_wait_timeout: Duration,
+    /// Maximum number of concurrent general requests permitted to wait in the
+    /// certificate wait gate before returning `503 ERR_AUTH_CAPACITY`.
+    /// Defaults to [`DEFAULT_MAX_CERTIFICATE_WAITERS`] (`1_000`).
+    pub max_certificate_waiters: usize,
+    /// Interval between background maintenance sweeps that prune expired
+    /// certificate-gate sessions/observations and compact sparse transport
+    /// maps. Defaults to [`DEFAULT_SESSION_REAP_INTERVAL`] (30 seconds).
+    pub session_reap_interval: Duration,
+    /// Whether to eagerly insert an owned [`Authenticated`](crate::Authenticated)
+    /// extension alongside [`AuthenticatedRef`](crate::AuthenticatedRef).
+    ///
+    /// Defaults to `true` so downstream handlers using `axum::Extension<Authenticated>`
+    /// or `req.extensions().get::<Authenticated>()` continue to work unchanged.
+    /// Set to `false` on high-throughput certificate-gated routes that extract
+    /// [`AuthenticatedRef`](crate::AuthenticatedRef) to avoid eagerly cloning
+    /// `Vec<VerifiableCertificate>` per request; extracting
+    /// [`Authenticated`](crate::Authenticated) via `FromRequestParts` still
+    /// works seamlessly by converting lazily from `AuthenticatedRef`.
+    pub insert_owned_authenticated_extension: bool,
     /// Optional verbosity for a default `tracing` subscriber.
     ///
     /// When `None` (the default), this crate does not install any tracing
@@ -125,13 +269,14 @@ pub struct AuthMiddlewareConfig<W: WalletInterface> {
     /// is the idiomatic pattern for library consumers.
     ///
     /// When `Some(level)`, a default subscriber can be installed via
-    /// [`AuthMiddlewareConfig::try_init_tracing`] that filters log records at
-    /// or above `level`. Mirrors the `logLevel` option in the TypeScript
-    /// `auth-express-middleware`: `Level::ERROR` means only errors log,
-    /// `Level::DEBUG` means everything logs, and so on.
+    /// `AuthMiddlewareConfig::try_init_tracing` (available when the default
+    /// `tracing-init` feature is enabled) that filters log records at or above
+    /// `level`. Setting `log_level` alone does **not** install a subscriber.
     pub log_level: Option<tracing::Level>,
 }
 
+#[cfg(feature = "tracing-init")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tracing-init")))]
 impl<W: WalletInterface> AuthMiddlewareConfig<W> {
     /// Initialize a default `tracing_subscriber` using this config's `log_level`.
     ///
@@ -141,8 +286,9 @@ impl<W: WalletInterface> AuthMiddlewareConfig<W> {
     /// - If `log_level` is `Some(level)`, installs a default
     ///   `tracing_subscriber::fmt` subscriber with a `LevelFilter` at `level`.
     ///
-    /// Safe to call at most once per process: returns `Err(_)` if a global
-    /// subscriber has already been installed.
+    /// # Errors
+    /// Returns [`tracing_subscriber::util::TryInitError`] if a global tracing
+    /// subscriber has already been installed in this process.
     pub fn try_init_tracing(&self) -> Result<(), tracing_subscriber::util::TryInitError> {
         use tracing_subscriber::util::SubscriberInitExt;
 
@@ -157,11 +303,12 @@ impl<W: WalletInterface> AuthMiddlewareConfig<W> {
     }
 }
 
-/// Builder for `AuthMiddlewareConfig`.
+/// Builder for [`AuthMiddlewareConfig`].
 ///
 /// The wallet field is required; all other fields are optional with sensible
 /// defaults. Call `build()` to produce the final configuration, which returns
-/// an error if the wallet has not been set.
+/// an error if the wallet has not been set or if any configured limit is zero
+/// or incoherent.
 pub struct AuthMiddlewareConfigBuilder<W: WalletInterface> {
     wallet: Option<W>,
     allow_unauthenticated: bool,
@@ -170,20 +317,23 @@ pub struct AuthMiddlewareConfigBuilder<W: WalletInterface> {
     session_manager: Option<SessionManager>,
     on_certificates_received: Option<Arc<OnCertificatesReceived>>,
     certificate_authorizer: Option<Arc<CertificateAuthorizer>>,
+    allow_application_managed_responses: bool,
+    max_request_bytes: usize,
+    max_handshake_bytes: usize,
+    max_response_bytes: usize,
+    max_total_buffered_bytes: usize,
+    max_concurrent_body_reads: usize,
+    body_read_timeout: Duration,
+    certificate_wait_timeout: Duration,
+    max_certificate_waiters: usize,
+    session_reap_interval: Duration,
+    insert_owned_authenticated_extension: bool,
     log_level: Option<tracing::Level>,
 }
 
 impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
     /// Create a new builder with default values.
-    ///
-    /// Defaults:
-    /// - `wallet`: None (must be set before `build()`)
-    /// - `allow_unauthenticated`: false
-    /// - `certificates_to_request`: None
-    /// - `session_manager`: None
-    /// - `on_certificates_received`: None
-    /// - `certificate_authorizer`: None
-    /// - `log_level`: None (caller owns tracing setup)
+    #[must_use]
     pub fn new() -> Self {
         Self {
             wallet: None,
@@ -193,23 +343,37 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
             session_manager: None,
             on_certificates_received: None,
             certificate_authorizer: None,
+            allow_application_managed_responses: false,
+            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
+            max_handshake_bytes: DEFAULT_MAX_HANDSHAKE_BYTES,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_total_buffered_bytes: DEFAULT_MAX_TOTAL_BUFFERED_BYTES,
+            max_concurrent_body_reads: DEFAULT_MAX_CONCURRENT_BODY_READS,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            certificate_wait_timeout: Duration::ZERO,
+            max_certificate_waiters: DEFAULT_MAX_CERTIFICATE_WAITERS,
+            session_reap_interval: DEFAULT_SESSION_REAP_INTERVAL,
+            insert_owned_authenticated_extension: true,
             log_level: None,
         }
     }
 
     /// Set the wallet implementation (required).
+    #[must_use]
     pub fn wallet(mut self, wallet: W) -> Self {
         self.wallet = Some(wallet);
         self
     }
 
     /// Set whether unauthenticated requests are allowed through.
+    #[must_use]
     pub fn allow_unauthenticated(mut self, value: bool) -> Self {
         self.allow_unauthenticated = value;
         self
     }
 
     /// Set the certificates to request from peers.
+    #[must_use]
     pub fn certificates_to_request(mut self, certs: RequestedCertificateSet) -> Self {
         self.certificates_to_request = Some(certs);
         self
@@ -218,20 +382,24 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
     /// Set the trusted certifier identity keys (compressed DER hex).
     ///
     /// A non-empty set engages MANDATORY certificate validation and the
-    /// per-identity gate; an empty set (the default) means certificates are not
+    /// per-session gate; an empty set (the default) means certificates are not
     /// required. See [`AuthMiddlewareConfig::trusted_certifiers`].
+    #[must_use]
     pub fn trusted_certifiers(mut self, certifiers: Vec<String>) -> Self {
         self.trusted_certifiers = certifiers;
         self
     }
 
-    /// Set the session manager.
+    /// Set the session manager (used by
+    /// [`AuthLayer::from_config_standalone`](crate::middleware::AuthLayer::from_config_standalone)).
+    #[must_use]
     pub fn session_manager(mut self, manager: SessionManager) -> Self {
         self.session_manager = Some(manager);
         self
     }
 
     /// Set the callback invoked when certificates are received from a peer.
+    #[must_use]
     pub fn on_certificates_received(mut self, cb: OnCertificatesReceived) -> Self {
         self.on_certificates_received = Some(Arc::new(cb));
         self
@@ -244,8 +412,115 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
     /// exact session certificate-valid. Rejection or timeout fails closed. If
     /// request dispatch is cancelled before the callback decides, the pending
     /// attempt is removed and an authenticated retry may decide the session.
+    #[must_use]
     pub fn certificate_authorizer(mut self, authorizer: CertificateAuthorizer) -> Self {
         self.certificate_authorizer = Some(Arc::new(authorizer));
+        self
+    }
+
+    /// Permit handlers to attach
+    /// [`ApplicationManagedResponse`](crate::middleware::ApplicationManagedResponse)
+    /// to stream responses without complete-body BRC-104 response signing.
+    ///
+    /// This is intended for protocols such as authenticated SSE that sign their
+    /// own stream boundaries and transcript. Enabling the option does not bypass
+    /// request authentication, and unmarked responses remain ordinary signed
+    /// BRC-104 responses.
+    #[must_use]
+    pub fn allow_application_managed_responses(mut self, value: bool) -> Self {
+        self.allow_application_managed_responses = value;
+        self
+    }
+
+    /// Set the maximum byte size of an authenticated general request body.
+    /// Must be non-zero and `<= max_total_buffered_bytes`.
+    #[must_use]
+    pub fn max_request_bytes(mut self, bytes: usize) -> Self {
+        self.max_request_bytes = bytes;
+        self
+    }
+
+    /// Set the maximum byte size of a `/.well-known/auth` handshake body.
+    /// Must be non-zero and `<= max_total_buffered_bytes`.
+    #[must_use]
+    pub fn max_handshake_bytes(mut self, bytes: usize) -> Self {
+        self.max_handshake_bytes = bytes;
+        self
+    }
+
+    /// Set the maximum byte size of a buffered BRC-104 signed response body.
+    /// Must be non-zero and `<= max_total_buffered_bytes`.
+    #[must_use]
+    pub fn max_response_bytes(mut self, bytes: usize) -> Self {
+        self.max_response_bytes = bytes;
+        self
+    }
+
+    /// Set the global in-flight buffered body byte ceiling across all requests.
+    /// Must be non-zero and at least as large as `max_request_bytes`,
+    /// `max_handshake_bytes`, and `max_response_bytes`.
+    #[must_use]
+    pub fn max_total_buffered_bytes(mut self, bytes: usize) -> Self {
+        self.max_total_buffered_bytes = bytes;
+        self
+    }
+
+    /// Set the maximum number of concurrent HTTP body streams actively being
+    /// read before returning `503 ERR_AUTH_CAPACITY`. Must be non-zero.
+    #[must_use]
+    pub fn max_concurrent_body_reads(mut self, max_reads: usize) -> Self {
+        self.max_concurrent_body_reads = max_reads;
+        self
+    }
+
+    /// Set the timeout for reading an HTTP request or handshake body.
+    /// Must be non-zero.
+    #[must_use]
+    pub fn body_read_timeout(mut self, timeout: Duration) -> Self {
+        self.body_read_timeout = timeout;
+        self
+    }
+
+    /// Set how long racing authenticated general requests wait for a pending
+    /// session certificate decision before returning signed `408
+    /// CERTIFICATE_TIMEOUT`.
+    #[must_use]
+    pub fn certificate_wait_timeout(mut self, timeout: Duration) -> Self {
+        self.certificate_wait_timeout = timeout;
+        self
+    }
+
+    /// Set the global maximum number of concurrent requests allowed to wait in
+    /// the certificate wait gate before returning `503 ERR_AUTH_CAPACITY`.
+    /// Must be non-zero.
+    #[must_use]
+    pub fn max_certificate_waiters(mut self, max_waiters: usize) -> Self {
+        self.max_certificate_waiters = max_waiters;
+        self
+    }
+
+    /// Set the interval between background maintenance sweeps that prune
+    /// expired certificate-gate sessions/observations and compact sparse
+    /// internal maps. Must be non-zero.
+    #[must_use]
+    pub fn session_reap_interval(mut self, interval: Duration) -> Self {
+        self.session_reap_interval = interval;
+        self
+    }
+
+    /// Control whether the middleware eagerly inserts an owned
+    /// [`Authenticated`](crate::Authenticated) extension alongside
+    /// [`AuthenticatedRef`](crate::AuthenticatedRef).
+    ///
+    /// Defaults to `true` for full compatibility with `axum::Extension<Authenticated>`
+    /// and raw `req.extensions().get::<Authenticated>()`. Setting `false`
+    /// eliminates per-request `Vec<VerifiableCertificate>` cloning on
+    /// certificate-gated hot paths using [`AuthenticatedRef`](crate::AuthenticatedRef),
+    /// while [`Authenticated`](crate::Authenticated) extraction via
+    /// `FromRequestParts` continues to work lazily from `AuthenticatedRef`.
+    #[must_use]
+    pub fn insert_owned_authenticated_extension(mut self, value: bool) -> Self {
+        self.insert_owned_authenticated_extension = value;
         self
     }
 
@@ -253,11 +528,13 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
     ///
     /// Setting this field only records the desired level on the built config —
     /// it does not itself install a subscriber. Call
-    /// [`AuthMiddlewareConfig::try_init_tracing`] after `build()` if you want
-    /// this crate to install a default `tracing_subscriber::fmt` subscriber
-    /// filtered at the given level. If you omit this call (or leave
-    /// `log_level` unset), the caller is expected to configure tracing
-    /// themselves, which is the idiomatic Rust library pattern.
+    /// `AuthMiddlewareConfig::try_init_tracing` (when the default
+    /// `tracing-init` feature is enabled) after `build()` if you want this
+    /// crate to install a default `tracing_subscriber::fmt` subscriber filtered
+    /// at the given level. If you omit this call (or leave `log_level` unset),
+    /// the caller is expected to configure tracing themselves, which is the
+    /// idiomatic Rust library pattern.
+    #[must_use]
     pub fn log_level(mut self, level: tracing::Level) -> Self {
         self.log_level = Some(level);
         self
@@ -265,11 +542,70 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
 
     /// Build the configuration.
     ///
-    /// Returns `AuthMiddlewareError::Config` if the wallet has not been set.
+    /// # Errors
+    /// Returns [`AuthMiddlewareError::Config`] if the wallet has not been set,
+    /// any byte/concurrency/timeout limit is zero, or any per-message byte
+    /// limit exceeds `max_total_buffered_bytes`.
     pub fn build(self) -> Result<AuthMiddlewareConfig<W>, AuthMiddlewareError> {
         let wallet = self
             .wallet
             .ok_or_else(|| AuthMiddlewareError::Config("wallet is required".to_string()))?;
+
+        if self.max_request_bytes == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_request_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_handshake_bytes == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_handshake_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_response_bytes == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_response_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_total_buffered_bytes == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_total_buffered_bytes must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_concurrent_body_reads == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_concurrent_body_reads must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_certificate_waiters == 0 {
+            return Err(AuthMiddlewareError::Config(
+                "max_certificate_waiters must be greater than zero".to_string(),
+            ));
+        }
+        if self.body_read_timeout.is_zero() {
+            return Err(AuthMiddlewareError::Config(
+                "body_read_timeout must be greater than zero".to_string(),
+            ));
+        }
+        if self.session_reap_interval.is_zero() {
+            return Err(AuthMiddlewareError::Config(
+                "session_reap_interval must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_request_bytes > self.max_total_buffered_bytes {
+            return Err(AuthMiddlewareError::Config(
+                "max_request_bytes cannot exceed max_total_buffered_bytes".to_string(),
+            ));
+        }
+        if self.max_handshake_bytes > self.max_total_buffered_bytes {
+            return Err(AuthMiddlewareError::Config(
+                "max_handshake_bytes cannot exceed max_total_buffered_bytes".to_string(),
+            ));
+        }
+        if self.max_response_bytes > self.max_total_buffered_bytes {
+            return Err(AuthMiddlewareError::Config(
+                "max_response_bytes cannot exceed max_total_buffered_bytes".to_string(),
+            ));
+        }
 
         let config = AuthMiddlewareConfig {
             wallet,
@@ -279,11 +615,28 @@ impl<W: WalletInterface> AuthMiddlewareConfigBuilder<W> {
             session_manager: self.session_manager,
             on_certificates_received: self.on_certificates_received,
             certificate_authorizer: self.certificate_authorizer,
+            allow_application_managed_responses: self.allow_application_managed_responses,
+            max_request_bytes: self.max_request_bytes,
+            max_handshake_bytes: self.max_handshake_bytes,
+            max_response_bytes: self.max_response_bytes,
+            max_total_buffered_bytes: self.max_total_buffered_bytes,
+            max_concurrent_body_reads: self.max_concurrent_body_reads,
+            body_read_timeout: self.body_read_timeout,
+            certificate_wait_timeout: self.certificate_wait_timeout,
+            max_certificate_waiters: self.max_certificate_waiters,
+            session_reap_interval: self.session_reap_interval,
+            insert_owned_authenticated_extension: self.insert_owned_authenticated_extension,
             log_level: self.log_level,
         };
 
         tracing::info!(
             allow_unauthenticated = config.allow_unauthenticated,
+            allow_application_managed_responses = config.allow_application_managed_responses,
+            max_request_bytes = config.max_request_bytes,
+            max_handshake_bytes = config.max_handshake_bytes,
+            max_response_bytes = config.max_response_bytes,
+            max_total_buffered_bytes = config.max_total_buffered_bytes,
+            max_concurrent_body_reads = config.max_concurrent_body_reads,
             log_level = ?config.log_level,
             "auth middleware configured"
         );
@@ -682,6 +1035,7 @@ mod tests {
         assert_eq!(config.log_level, Some(tracing::Level::WARN));
     }
 
+    #[cfg(feature = "tracing-init")]
     #[test]
     fn test_try_init_tracing_noop_when_level_is_none() {
         // When `log_level` is None, `try_init_tracing` must not install a
@@ -694,5 +1048,98 @@ mod tests {
             .unwrap();
         assert!(config.log_level.is_none());
         assert!(config.try_init_tracing().is_ok());
+    }
+
+    #[test]
+    fn test_builder_rejects_zero_and_incoherent_limits() {
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_request_bytes(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_handshake_bytes(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_response_bytes(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_total_buffered_bytes(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_concurrent_body_reads(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_certificate_waiters(0)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .body_read_timeout(Duration::ZERO)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_total_buffered_bytes(1024)
+                .max_request_bytes(2048)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_total_buffered_bytes(1024)
+                .max_handshake_bytes(2048)
+                .max_request_bytes(512)
+                .max_response_bytes(512)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+        assert!(matches!(
+            AuthMiddlewareConfigBuilder::new()
+                .wallet(MockWallet)
+                .max_total_buffered_bytes(1024)
+                .max_request_bytes(512)
+                .max_handshake_bytes(512)
+                .max_response_bytes(2048)
+                .build(),
+            Err(AuthMiddlewareError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn test_default_maintenance_and_seen_nonce_constants() {
+        assert_eq!(DEFAULT_SESSION_REAP_INTERVAL, Duration::from_secs(30));
+        assert_eq!(DEFAULT_STANDALONE_SEEN_NONCE_CAP, 4_096);
+
+        let config = AuthMiddlewareConfigBuilder::new()
+            .wallet(MockWallet)
+            .build()
+            .unwrap();
+        assert_eq!(config.session_reap_interval, Duration::from_secs(30));
     }
 }

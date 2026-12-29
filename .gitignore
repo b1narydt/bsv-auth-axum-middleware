@@ -1,5 +1,7 @@
 Cargo.lock
 target/
+*.log
+.DS_Store
 
 # Local planning docs (not pushed / not published)
 docs/

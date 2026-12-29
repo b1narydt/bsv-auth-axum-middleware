@@ -1,7 +1,7 @@
-//! MockWallet wrapping Arc<ProtoWallet> for Clone + WalletInterface.
+//! `MockWallet` wrapping `Arc<ProtoWallet>` for `Clone + WalletInterface`.
 //!
-//! Delegates all crypto methods to ProtoWallet's WalletInterface impl and
-//! provides in-memory certificate storage for list_certificates and prove_certificate.
+//! Delegates all crypto methods to `ProtoWallet`'s `WalletInterface` impl and
+//! provides in-memory certificate storage for `list_certificates` and `prove_certificate`.
 
 use std::sync::Arc;
 
@@ -11,14 +11,15 @@ use tokio::sync::Mutex;
 use bsv::auth::certificates::master::MasterCertificate;
 use bsv::primitives::private_key::PrivateKey;
 use bsv::wallet::error::WalletError;
+#[allow(clippy::wildcard_imports)]
 use bsv::wallet::interfaces::*;
 use bsv::wallet::proto_wallet::ProtoWallet;
 
-/// Test wallet wrapping ProtoWallet in Arc for Clone support.
+/// Test wallet wrapping `ProtoWallet` in `Arc` for `Clone` support.
 ///
-/// ProtoWallet does not implement Clone (PrivateKey/KeyDeriver lack Clone).
-/// MockWallet wraps it in Arc so that AuthFetch<W: Clone> is satisfied.
-/// Certificate storage is provided via Arc<Mutex<Vec<MasterCertificate>>>.
+/// `ProtoWallet` does not implement `Clone` (`PrivateKey`/`KeyDeriver` lack `Clone`).
+/// `MockWallet` wraps it in `Arc` so that `AuthFetch<W: Clone>` is satisfied.
+/// Certificate storage is provided via `Arc<Mutex<Vec<MasterCertificate>>>`.
 #[derive(Clone)]
 pub struct MockWallet {
     inner: Arc<ProtoWallet>,
@@ -159,7 +160,7 @@ impl WalletInterface for MockWallet {
         );
 
         Ok(ListCertificatesResult {
-            total_certificates: matching.len() as u32,
+            total_certificates: u32::try_from(matching.len()).unwrap_or(u32::MAX),
             certificates: matching,
         })
     }

@@ -13,7 +13,7 @@ use bsv::auth::{
 use bsv::primitives::private_key::PrivateKey;
 use bsv::wallet::interfaces::CertificateType;
 use bsv_auth_axum_middleware::{
-    ActixTransport, AuthLayer, AuthMiddlewareConfigBuilder, Authenticated,
+    AuthLayer, AuthMiddlewareConfigBuilder, Authenticated, AxumTransport,
     CertificateAuthorizationDecision, CertificateAuthorizer, CertificateGate,
 };
 use indexmap::IndexMap;
@@ -60,7 +60,7 @@ async fn same_wallet_distinct_sessions_keep_their_own_certificates() {
             }
             assert_ne!(serials[0], serials[1]);
             let server = MockWallet::new(PrivateKey::from_random().unwrap());
-            let transport = Arc::new(ActixTransport::new());
+            let transport = Arc::new(AxumTransport::new());
             let peer = Arc::new(Peer::new(server.clone(), transport.clone()));
             let requested = RequestedCertificateSet {
                 certifiers: vec![issuer_id.clone()],
@@ -114,11 +114,15 @@ async fn same_wallet_distinct_sessions_keep_their_own_certificates() {
 // Low-level frames let hostile tests vary sender-selected metadata without
 // relying on AuthFetch to construct only honest exchanges.
 async fn handshake(http: &reqwest::Client, url: &str, holder: &str) -> String {
+    static NONCE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NONCE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut nonce_bytes = [9u8; 32];
+    nonce_bytes[..8].copy_from_slice(&seq.to_le_bytes());
     let response = http
         .post(format!("{url}.well-known/auth"))
         .json(&serde_json::json!({
             "version":"0.1", "messageType":"initialRequest", "identityKey":holder,
-            "initialNonce": B64.encode([9;32])
+            "initialNonce": B64.encode(nonce_bytes)
         }))
         .send()
         .await
@@ -328,11 +332,11 @@ async fn start_policy_server(
     )
     .await
     .unwrap();
-    let certificate = VerifiableCertificate::new(certificate.certificate, IndexMap::new());
+    let certificate = VerifiableCertificate::new(certificate.certificate.clone(), IndexMap::new());
     let server_key = PrivateKey::from_random().unwrap();
     let verifier = server_key.to_public_key().to_der_hex();
     let server = MockWallet::new(server_key);
-    let transport = Arc::new(ActixTransport::new());
+    let transport = Arc::new(AxumTransport::new());
     let peer = Arc::new(Peer::new(server.clone(), transport.clone()));
     let requested = RequestedCertificateSet {
         certifiers: vec![issuer_id.clone()],
@@ -575,6 +579,7 @@ async fn authorized_sdk_session_never_precedes_its_local_certificate_batch() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn hostile_frames_and_late_identity_callbacks_cannot_replace_session_authority() {
     use bsv::auth::certificates::VerifiableCertificate;
     let issuer_key = PrivateKey::from_random().unwrap();
@@ -604,7 +609,7 @@ async fn hostile_frames_and_late_identity_callbacks_cannot_replace_session_autho
     let server_key = PrivateKey::from_random().unwrap();
     let verifier = server_key.to_public_key().to_der_hex();
     let server = MockWallet::new(server_key);
-    let transport = Arc::new(ActixTransport::new());
+    let transport = Arc::new(AxumTransport::new());
     let peer = Arc::new(Peer::new(server.clone(), transport.clone()));
     // SDK callbacks may be delayed and delivered through a shared queue.
     // Their completion order carries no session authority.
@@ -673,7 +678,7 @@ async fn hostile_frames_and_late_identity_callbacks_cannot_replace_session_autho
         &holder,
         &verifier,
         &a,
-        VerifiableCertificate::new(wrong_type.certificate, IndexMap::new()),
+        VerifiableCertificate::new(wrong_type.certificate.clone(), IndexMap::new()),
         11,
     )
     .await;
@@ -778,7 +783,7 @@ async fn hostile_frames_and_late_identity_callbacks_cannot_replace_session_autho
     );
     let first_won = r1.unwrap().status() == 200;
     assert_ne!(first_won, r2.unwrap().status() == 200);
-    let index = if first_won { 0 } else { 1 };
+    let index = usize::from(!first_won);
     assert_eq!(
         gate.validated_for_session(&c, &holder).await.unwrap()[0].serial_number,
         certs[index].serial_number
@@ -787,6 +792,7 @@ async fn hostile_frames_and_late_identity_callbacks_cannot_replace_session_autho
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn retained_nonempty_fields_reject_missing_substituted_and_extra_proofs() {
     use bsv::auth::certificates::VerifiableCertificate;
     let issuer_key = PrivateKey::from_random().unwrap();
@@ -814,7 +820,7 @@ async fn retained_nonempty_fields_reject_missing_substituted_and_extra_proofs() 
     let verifier_key = server_key.to_public_key();
     let verifier = verifier_key.to_der_hex();
     let server = MockWallet::new(server_key);
-    let transport = Arc::new(ActixTransport::new());
+    let transport = Arc::new(AxumTransport::new());
     let peer = Arc::new(Peer::new(server.clone(), transport.clone()));
     let requested = RequestedCertificateSet {
         certifiers: vec![issuer_id.clone()],
@@ -869,8 +875,8 @@ async fn retained_nonempty_fields_reject_missing_substituted_and_extra_proofs() 
                 .unwrap()
         };
         let cert = VerifiableCertificate::new(master.certificate.clone(), keyring);
-        let mut proof =
-            proof_message(&wallet, &holder, &verifier, &nonce, cert, tag as u8 + 50).await;
+        let proof_tag = u8::try_from(tag).unwrap() + 50;
+        let mut proof = proof_message(&wallet, &holder, &verifier, &nonce, cert, proof_tag).await;
         // The sender cannot redefine the retained request to match its keyring.
         proof.requested_certificates = Some(RequestedCertificateSet {
             certifiers: vec![],
@@ -896,6 +902,7 @@ async fn retained_nonempty_fields_reject_missing_substituted_and_extra_proofs() 
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn sdk_eviction_removes_the_corresponding_certificate_batch() {
     use bsv::auth::certificates::VerifiableCertificate;
     let issuer_key = PrivateKey::from_random().unwrap();
@@ -925,8 +932,12 @@ async fn sdk_eviction_removes_the_corresponding_certificate_batch() {
     let server_key = PrivateKey::from_random().unwrap();
     let verifier = server_key.to_public_key().to_der_hex();
     let server = MockWallet::new(server_key);
-    let transport = Arc::new(ActixTransport::new());
-    let peer = Arc::new(Peer::new(server.clone(), transport.clone()));
+    let transport = Arc::new(AxumTransport::new());
+    let peer = Arc::new(Peer::with_session_manager(
+        server.clone(),
+        transport.clone(),
+        bsv::auth::session_manager::SessionManager::with_config(350, 1024),
+    ));
     // SDK callbacks may be delayed and delivered through a shared queue.
     // Their completion order carries no session authority.
     peer.listen_for_certificates_received(Arc::new(|_, _| {
@@ -946,6 +957,7 @@ async fn sdk_eviction_removes_the_corresponding_certificate_batch() {
             Box::pin(async { bsv_auth_axum_middleware::CertificateAuthorizationDecision::Accept })
         }))
         .certificates_to_request(requested)
+        .session_reap_interval(std::time::Duration::from_millis(100))
         .build()
         .unwrap();
     let layer = AuthLayer::from_config(config, peer.clone(), transport)
@@ -975,13 +987,10 @@ async fn sdk_eviction_removes_the_corresponding_certificate_batch() {
         200
     );
     assert!(gate.validated_for_session(&old, &holder).await.is_some());
-    // Exercise the pinned SDK's real 1024-session cap without test-only SDK APIs.
-    let mut newest = String::new();
-    for _ in 0..1025 {
-        newest = handshake(&http, &url, &holder).await;
-    }
+    // Let the SDK idle-TTL evict `old` (bsv-sdk 0.8.1+ protects authenticated
+    // sessions from eviction by unauthenticated initialRequest floods).
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
     assert!(peer.session_peer_identity_for(&old).await.is_none());
-    assert_eq!(peer.sessions_for_identity(&holder).await.len(), 1024);
     // No further certificate exchange: the periodic lifecycle cleanup must
     // reclaim the evicted batch even when the server becomes idle now.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -994,6 +1003,7 @@ async fn sdk_eviction_removes_the_corresponding_certificate_batch() {
         gate.validated_for_session(&old, &holder).await.is_none(),
         "evicted session retained its certificate batch"
     );
+    let newest = handshake(&http, &url, &holder).await;
     let proof = proof_message(&wallet, &holder, &verifier, &newest, certs[1].clone(), 91).await;
     assert_eq!(
         http.post(&endpoint)

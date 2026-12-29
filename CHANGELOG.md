@@ -1,4 +1,75 @@
-## 0.5.0 — blocking certificate authorization (#552)
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Security
+- **Streaming incremental global buffer budget (F-01):** Replaced upfront
+  `Content-Length` pre-reservation and post-collect resizing with incremental
+  per-frame reservation as bytes actually arrive, preventing slowloris
+  `Content-Length` budget-starvation and unbounded chunked-body buffering.
+  Added `max_concurrent_body_reads` (default `1_000`) to cap slow-body reader
+  concurrency and `Connection: close` on early request/handshake body-read
+  rejections (`400`/`408`/`413`/`415`/`503`).
+- **Certificate waiter cleanup & lost-wakeup fix (F-02):** Replaced leaked
+  `session_waiters` entries with reference-counted RAII slots cleaned up on
+  timeout, cancellation, commit, rejection, and session pruning; enabled
+  `tokio::sync::Notify::notified()` before state checks to eliminate lost
+  wakeups under concurrent commit/reject races.
+- **Canonical lowercase `Authenticated.identity_key` (F-03):** Normalized
+  `identity_key` to lowercase ASCII hex across header extraction, session
+  authorization, and certificate gate lookups to prevent case-aliasing in
+  downstream ACL checks.
+- **Consistent certificate refusal handling (F-04):** Routed waiting-request
+  `SessionWaitOutcome::Rejected` through `handle_certificate_refusal_signing`
+  and fixed the state-change fallback to preserve the original refusal status
+  and body (`403 ERR_CERTIFICATE_REJECTED`) instead of masking it as `408`.
+- **Handshake hardening (F-05):** Released raw handshake body bytes and buffer
+  budget immediately after JSON deserialization; enforced `version == "0.1"`,
+  valid compressed public keys, and bounded `16..=128`-byte canonical Base64
+  nonces across all handshake message types; rejected duplicate in-flight
+  nonces in `AxumTransport::try_register_pending` with `400`; replaced
+  silent `.unwrap_or_default()` JSON serialization with fail-closed error
+  handling.
+- **Response header integrity & error sanitization (F-06):** Validated bound
+  response headers strictly via `try_serialize_from_http_response` (rejecting
+  duplicate, non-UTF-8, or control-character headers with `500`), stripped
+  handler-injected `x-bsv-auth*` and stale `transfer-encoding` headers before
+  overwriting authoritative middleware headers, and sanitized client-facing
+  `ERR_RESPONSE_SIGNING_FAILED` descriptions while logging inner details.
+- **Crate-wide `#![forbid(unsafe_code)]`, redacted `Debug`, and config
+  validation (F-09/F-10):** Rejected zero or incoherent limit configurations in
+  `AuthMiddlewareConfigBuilder::build()`, bounded request method (`<= 32 B`)
+  and URI (`<= 8 KiB`) lengths, removed `unreachable!()` from `IntoResponse`,
+  and added redacted `Debug` implementations on all public state types.
+
+### Performance
+- **Hot-path zero-copy & allocation elimination (F-07):** Added single-pass
+  zero-alloc auth and bound request header parsers, stack-buffered Base64
+  decoding, exact-capacity payload serialization, single-frame zero-copy body
+  collection, and moved `Response::into_parts()` + `Bytes` directly without
+  cloning `HeaderMap` or copying response bytes.
+- **Lock & clone reduction (F-08):** Wrapped `AuthLayer`/`AuthService` and
+  `CertificateGate` state in single `Arc`s (O(1) clone), added lock-free
+  `OnceLock<Arc<[VerifiableCertificate]>>` fast path for committed session
+  batches, reduced ungated/gated SDK read locks on `authorize_live_session`,
+  and throttled inline session pruning (`>= 1s` interval + atomic in-flight
+  guard).
+
+### Changed
+- Gated `tracing-subscriber` behind default-enabled Cargo feature `tracing-init`
+  so services using custom tracing pipelines can disable it via
+  `default-features = false`.
+- Deprecated `helpers::build_auth_message` in favor of
+  `helpers::try_build_auth_message`.
+- Added `SECURITY.md` and expanded `README.md` with layer-ordering, security,
+  performance, panic, and wire-compatibility documentation.
+
+## [0.5.0] — blocking certificate authorization (#552)
 
 - Add mandatory async `CertificateAuthorizer` policy decisions for every
   certificate-gated configuration. `trusted_certifiers` without an authorizer
@@ -33,7 +104,7 @@
   authorizer, pre-taken observer, unsigned invalid requests, and observer-map
   capacity/expiry.
 
-## 0.4.1 — session-bound HTTP certificate batches (#529)
+## [0.4.1] — session-bound HTTP certificate batches (#529)
 
 - Bind HTTP certificate authority to the exact authenticated local BRC session,
   not the wallet identity shared by concurrent sessions.
@@ -47,13 +118,6 @@
   `AuthenticatedSession` and read-only session batch lookup.
 - Consume the maintained 0.8.1 SDK source and cover both certificate orders,
   concurrent/reused HTTP, zero/nonempty disclosure and hostile frames.
-
-# Changelog
-
-All notable changes to this project will be documented in this file.
-
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.1.1] - 2026-04-12
 
